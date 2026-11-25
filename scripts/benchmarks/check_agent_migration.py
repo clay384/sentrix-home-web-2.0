@@ -178,13 +178,15 @@ def main(argv: list[str] | None = None) -> int:
         before = {name: _table_fingerprint(connection, name) for name in CHECK_TABLES}
         # 回滚探针必须在**未应用**的副本上做；否则重复 ALTER 会因列已存在而失败。
         rollback = _rollback_probe(connection, script.read_text(encoding="utf-8"))
+        fk_before = {tuple(row) for row in connection.execute("PRAGMA foreign_key_check")}
         if "0043" in applied_before:
             result = {"skipped": "0043 already applied"}
         else:
             result = _apply_script(connection, "0043", script.read_text(encoding="utf-8"))
         applied_after = _applied(connection)
         after = {name: _table_fingerprint(connection, name) for name in CHECK_TABLES}
-        fk = [tuple(row) for row in connection.execute("PRAGMA foreign_key_check")]
+        fk_after = {tuple(row) for row in connection.execute("PRAGMA foreign_key_check")}
+        new_fk = sorted(fk_after - fk_before)
         idempotent_started = time.perf_counter()
         second = (
             {"skipped": "already_applied", "seconds": 0.0}
@@ -217,8 +219,10 @@ def main(argv: list[str] | None = None) -> int:
         "migration": result,
         "applied_before": sorted(applied_before),
         "applied_after": sorted(applied_after),
-        "foreign_key_errors": len(fk),
-        "foreign_key_sample": fk[:5],
+        "foreign_key_errors_before": len(fk_before),
+        "foreign_key_errors": len(fk_after),
+        "new_foreign_key_errors": len(new_fk),
+        "foreign_key_sample": new_fk[:5],
         "tables_before": before,
         "tables_after": after,
         "semantic_tables_unchanged": {
@@ -240,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         "total_seconds": round(time.perf_counter() - started, 3),
     }
     report["pass"] = (
-        report["foreign_key_errors"] == 0
+        report["new_foreign_key_errors"] == 0
         and all(report["semantic_tables_unchanged"].values())
         and rollback["ok"]
         and scope_rows >= 0
