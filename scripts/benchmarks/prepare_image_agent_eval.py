@@ -159,7 +159,7 @@ def _inspect(matrix: dict[str, Any], out: Path) -> dict[str, Any]:
     base = str(matrix.get("photobench_base_url") or "").rstrip("/")
     if base:
         try:
-            report["photobench_manifests"] = _get(base + "/datasets/manifests")
+            report["photobench_manifests"] = _get(base + "/manifests")
         except (urllib.error.URLError, ValueError) as error:
             problems.append(f"photobench_unreachable:{error}")
     for name, spec in (matrix.get("instances") or {}).items():
@@ -234,7 +234,7 @@ def _register_qa(matrix: dict[str, Any], out: Path) -> dict[str, Any]:
         if base:
             album_id = str(spec.get("album_id") or manifest.get("album_id") or "")
             try:
-                loaded = _get(base + f"/datasets/manifests/{album_id}")
+                loaded = _get(base + f"/manifests/{album_id}")
                 api_check = {
                     "visible": derived_name in (loaded.get("qa_sets") or {}),
                     "count": ((loaded.get("qa_set_versions") or {}).get(derived_name) or {}).get(
