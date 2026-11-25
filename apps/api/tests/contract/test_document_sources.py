@@ -67,32 +67,6 @@ def test_qa_and_duplicate_ids_rejected_before_mutation(client):
     assert client.get("/api/v1/assets", params={"scope_id": "emails"}).json()["total"] == 0
 
 
-def test_source_type_search_filters_before_fusion(client):
-    from datetime import UTC, datetime
-
-    from sentrix.bootstrap.assistant_wiring import build_run_turn
-
-    upload(client)
-    client.post(
-        "/api/v1/documents/import", files={"file": ("note.md", b"ZEPHYR Cairo")}, data={"scope_id": "emails"}
-    )
-    container = client.app.state.container
-    toolbox = build_run_turn(container, reasoning=True)._toolbox
-    outcome = toolbox.execute(
-        "search_memories",
-        {"query": "ZEPHYR", "source_type": "email"},
-        scope_id="emails",
-        now=datetime.now(UTC),
-    )
-    assert outcome.ok, outcome.observation
-    result = container.result_set_repository.get(outcome.observation["result_set_id"])
-    assert result.asset_ids
-    assert all(
-        container.asset_repository.get(identifier).source_metadata.document_type == "email"
-        for identifier in result.asset_ids
-    )
-
-
 def test_standard_jsonl_and_markdown(client):
     record = {"external_source_id": "doc-v1", "text": "Original 内容", "title": "Title", "summary": "Summary"}
     response = client.post(

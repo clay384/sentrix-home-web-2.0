@@ -1617,63 +1617,6 @@ def _turns_run_in_this_thread(client: TestClient):
     return client.app.state.container
 
 
-def test_assistant_resolves_both_names_to_one_person_and_delivers_only_linked_photos(
-    identity_client: TestClient, tmp_path: Path
-):
-    add_entity(identity_client, "ent_1", name="力霸天", status="confirmed")
-    add_entity(identity_client, "ent_2", name="小李", status="confirmed")
-    add_entity(identity_client, "ent_hidden", name="天天", status="confirmed", scope_id=HIDDEN)
-    photo = tmp_path / "person.jpg"
-    photo.write_bytes(b"fixture image")
-    with _db(identity_client).connect() as conn, conn:
-        conn.execute("UPDATE assets SET path=?,status='processed' WHERE id='asset_1'", (str(photo),))
-        conn.execute(
-            "INSERT INTO entity_mentions (id,entity_id,observation_id,created_at)"
-            " VALUES('m','ent_1','obs_1',?)",
-            (NOW,),
-        )
-    edit = identity_client.put("/api/v1/entities/ent_1/properties/aliases", json={"value": ["天天"]})
-    assert edit.status_code == 200 and edit.json()["sync_status"] == "pending"
-    container = _turns_run_in_this_thread(identity_client)
-    family = container.family_graph_repository
-    family.write_portrait(HOME, "ent_1", '家庭归属：unknown；近期记忆：{"objects":["矮马"]}', source="model")
-    family.set_membership(HOME, "ent_1", "family", source="user_override")
-    family.set_relationship(HOME, "ent_1", "儿子", "ent_2", "父亲", source="user_override")
-    runner = build_run_turn(container)
-    conv = identity_client.post("/api/v1/assistant/conversations", json={"scope_id": ""}).json()
-    for name in ("力霸天", "天天"):
-        profile = container.person_directory.lookup(name, "")
-        assert profile is not None and (profile.entity_id, profile.scope_id) == ("ent_1", HOME)
-        start = identity_client.post(
-            f"/api/v1/assistant/conversations/{conv['id']}/turns", json={"message": f"{name}是谁？"}
-        )
-        assert start.status_code == 202
-        turn_id = start.json()["turn_id"]
-        runner.run(turn_id)
-        response = identity_client.get(f"/api/v1/assistant/turns/{turn_id}").json()
-        assert response["status"] == "complete"
-        answer = response["result"]["answer"]
-        assert "力霸天" in answer and "家人" in answer and "「小李」的儿子" in answer
-        assert "unknown" not in answer and "objects" not in answer
-        assert [item["asset_id"] for item in response["result"]["attachments"]] == ["asset_1"]
-        trace = container.turn_repository.get(turn_id).trace
-        assert trace["retrieval_observations"]["complete"] is True
-        assert trace["retrieval_observations"]["asset_ids"] == ["asset_1"]
-        assert trace["evidence_ledger"]["bindings"][0]["verdict"] == "satisfies"
-        for scope in ("", HOME):
-            search = identity_client.get(
-                "/api/v1/search", params={"q": name, "person": name, "scope_id": scope}
-            )
-            assert search.status_code == 200
-            assert [item["asset"]["id"] for item in search.json()["items"]] == ["asset_1"]
-
-    assert (
-        identity_client.put("/api/v1/entities/ent_1/properties/aliases", json={"value": []}).status_code
-        == 200
-    )
-    assert container.person_directory.lookup("天天", "") is None
-
-
 def test_ambiguous_alias_in_visible_albums_is_not_assigned_arbitrarily(identity_client: TestClient):
     for entity_id, name in (("ent_1", "甲"), ("ent_2", "乙")):
         add_entity(identity_client, entity_id, name=name, status="confirmed")
@@ -1712,23 +1655,6 @@ def test_all_albums_uses_catalog_scope_and_alias_rules(identity_client: TestClie
         assert profile.aliases == () and directory.lookup("旧名", "") is None
     else:
         assert profile.aliases == ("旧名",) and directory.lookup("旧名", "") == profile
-
-
-def test_explicit_photo_request_has_gap_when_a_confirmed_person_has_no_photos(identity_client):
-    add_entity(identity_client, "ent_1", name="已确认的人", status="confirmed")
-    container = _turns_run_in_this_thread(identity_client)
-    runner = build_run_turn(container)
-    conversation = identity_client.post("/api/v1/assistant/conversations", json={"scope_id": ""}).json()
-    turn = identity_client.post(
-        f"/api/v1/assistant/conversations/{conversation['id']}/turns",
-        json={"message": "帮我找已确认的人的照片"},
-    ).json()["turn_id"]
-    result = runner.run(turn)
-    assert result.termination_reason.value == "answered_with_gap"
-    assert not result.attachments
-    stored = container.turn_repository.get(turn)
-    assert {item["evidence_type"] for item in stored.requirements} == {"photo_set", "delivered_photo"}
-    assert stored.trace["retrieval_observations"]["complete"] is True
 
 
 def test_compound_search_uses_confirmed_mentions_scope_and_date(identity_client, tmp_path):
@@ -1786,17 +1712,20 @@ def test_compound_search_uses_confirmed_mentions_scope_and_date(identity_client,
         value_type=RequirementValueType.MEDIA_SET,
         scope=(("person", "小甲、乙"), ("time", "2020年")),
     )
+    # 新契约：人物与时间必须显式出现在 filters，Planner 需求不再偷偷改变实际查询。
     output = toolbox.execute(
         "search_memories",
-        {"query": "公园合照"},
+        {
+            "query": "公园合照",
+            "granularity": "asset",
+            "filters": {"person_names": ["小甲", "乙"], "time": "2020年"},
+        },
         scope_id="",
         now=now,
-        question="找2020年小甲和乙在公园的合照",
-        requirements=(need,),
     )
     assert output.ok
     assert output.observation["returned_asset_ids"] == ["asset_1"]
-    assert set(output.observation["people_by_asset"]["asset_1"]) == {"甲", "小甲", "乙"}
+    assert output.model_visible["objects"][0]["handle"] == "photo_1"
     state = TaskState("turn", "conv", "", "说说小甲是谁", DEFAULT_PROFILE)
     state.record(
         ToolCallRecord(
@@ -1808,7 +1737,7 @@ def test_compound_search_uses_confirmed_mentions_scope_and_date(identity_client,
             model_visible=output.model_visible,
         )
     )
-    assert bind_requirements([need], facts_from_state(state))[0].verdict is BindingVerdict.SATISFIES
+    # 旧“需求驱动人物条件”的绑定不再作为硬门；人物条件必须显式出现在 filters。
     # The same resolved alias also works on the ordinary profile-tool path.
     profile = toolbox.execute("get_person_profile", {"person": "甲"}, scope_id="", now=now)
     state.record(

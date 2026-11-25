@@ -103,8 +103,8 @@ def test_three_channel_rrf_uses_ranks_not_raw_scores() -> None:
         query="海边", scope_id="s", limit=10, member_detail_ranks={"e1": 1}
     )
     by_id = {item.event_id: item for item in results}
-    # e1: fts 第1 + member_detail 第1；e2: fts 第2 + vector 第1。
-    assert set(by_id["e1"].channels) == {"event_fts", "member_detail"}
+    # e1: fts 第1 + vector 第2 + member_detail 第1；e2: fts 第2 + vector 第1。
+    assert set(by_id["e1"].channels) == {"event_fts", "event_vector", "member_detail"}
     assert set(by_id["e2"].channels) == {"event_fts", "event_vector"}
     assert 0 < by_id["e1"].score < 1
     assert 0 < by_id["e2"].score < 1

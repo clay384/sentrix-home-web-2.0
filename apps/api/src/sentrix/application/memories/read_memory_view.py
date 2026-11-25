@@ -217,8 +217,10 @@ class ReadMemoryViews:
             return self._stale_event(scope_id, event_id, chain, "redirect_limit")
 
         event = self._events.get(current_id)
-        if event is None or event.scope_id != scope_id:
+        if event is None or (scope_id and event.scope_id != scope_id):
             return self._stale_event(scope_id, event_id, chain, "event_missing_or_cross_scope")
+        # 空 scope 表示全部相册；引用仍用对象真实 scope，授权与关联读取都按它。
+        effective_scope = scope_id or event.scope_id
 
         observation_ids = tuple(self._events.observation_ids(current_id))
         observations = {
@@ -229,7 +231,7 @@ class ReadMemoryViews:
         assets = {asset.id: asset for asset in self._assets.get_many(asset_ids).values()}
         document = self._documents.active_for_event(current_id)
         participants = tuple(self._participants.list_participants(current_id))
-        stamp = self.stamp(scope_id)
+        stamp = self.stamp(effective_scope)
 
         reasons: list[str] = []
         if document is None:
@@ -239,7 +241,7 @@ class ReadMemoryViews:
             reasons.append("document_members_changed")
 
         members = self._members(observations, assets)
-        people = self._people(scope_id, observations, participants)
+        people = self._people(effective_scope, observations, participants)
         title = event.title or (document.title if document is not None else "")
         event_type = event.event_type or ""
         summary = document.summary if document is not None and not reasons else ""
@@ -275,7 +277,7 @@ class ReadMemoryViews:
 
         ref = MemoryObjectRef(
             object_kind=ObjectKind.EVENT,
-            scope_id=scope_id,
+            scope_id=effective_scope,
             object_id=current_id,
             document_id=document.id if document is not None else "",
             document_revision=document.revision if document is not None else 0,
@@ -296,7 +298,7 @@ class ReadMemoryViews:
         )
         ref = MemoryObjectRef(
             object_kind=ObjectKind.EVENT,
-            scope_id=scope_id,
+            scope_id=effective_scope,
             object_id=current_id,
             document_id=document.id if document is not None else "",
             document_revision=document.revision if document is not None else 0,
@@ -483,8 +485,9 @@ class ReadMemoryViews:
 
     def asset(self, asset_id: str, *, scope_id: str) -> AssetReadView | None:
         asset = self._assets.get(asset_id)
-        if asset is None or asset.scope_id != scope_id:
+        if asset is None or (scope_id and asset.scope_id != scope_id):
             return None
+        effective_scope = scope_id or asset.scope_id
         observations = tuple(
             sorted(
                 self._observations.list_by_asset(asset_id),
@@ -502,7 +505,7 @@ class ReadMemoryViews:
         occurrences = tuple(
             self._occurrences(
                 self._faces.list_occurrences(
-                    scope_id=scope_id,
+                    scope_id=effective_scope,
                     asset_id=asset_id,
                     limit=200,
                 )
@@ -518,7 +521,7 @@ class ReadMemoryViews:
         event_refs = tuple(
             MemoryObjectRef(
                 object_kind=ObjectKind.EVENT,
-                scope_id=scope_id,
+                scope_id=effective_scope,
                 object_id=event_id,
                 document_id=documents[event_id].id if event_id in documents else "",
                 document_revision=documents[event_id].revision if event_id in documents else 0,
@@ -528,7 +531,7 @@ class ReadMemoryViews:
             for event_id in unique_events
         )
         place = self._places.get(asset_id)
-        stamp = self.stamp(scope_id)
+        stamp = self.stamp(effective_scope)
         authority = fingerprint(
             {
                 "asset": (asset.id, asset.content_sha256, asset.captured_at, asset.status, asset.media_type),
@@ -548,7 +551,7 @@ class ReadMemoryViews:
         )
         ref = MemoryObjectRef(
             object_kind=ObjectKind.ASSET,
-            scope_id=scope_id,
+            scope_id=effective_scope,
             object_id=asset.id,
             content_sha256=asset.content_sha256,
             observation_id=selected.id if selected is not None else "",

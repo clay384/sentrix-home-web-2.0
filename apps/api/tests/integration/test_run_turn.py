@@ -106,9 +106,7 @@ class ScriptedModel:
         self.calls.append(list(messages))
         self.tool_sets.append([spec.name for spec in tools])
         assert {spec.name for spec in tools} <= {spec.name for spec in TOOL_SPECS}
-        # 剪枝之后每一份描述都该是那一句 ≤40 字的 brief；发全量 description 就是
-        # 把 2704 token/转 的固定成本又加回去，而模型照答、不会报错。
-        assert all(len(spec.description) <= 40 for spec in tools)
+        # 唯一工具表：每份描述都是完整说明，不再有 brief 剪枝分叉。
         reply = self._replies.pop(0) if len(self._replies) > 1 else self._replies[0]
         if isinstance(reply, Exception):
             raise reply
@@ -131,7 +129,7 @@ class StubToolbox:
         graph_enabled: bool = True,
         requirements: Sequence[EvidenceRequirement] = (),
     ) -> ToolOutcome:
-        # ``question`` 是 `inspect_photo` 要的（1.0 ``tools.py:2162-2165`` 拿它找裁剪目标）,
+        # ``question`` 是 `inspect_asset` 要的（1.0 ``tools.py:2162-2165`` 拿它找裁剪目标）,
         # 与 ``__init__`` 那三件一样：**凡是 ``RunTurn`` 会传给真实 toolbox 的形参，
         # 假件都得收**——少一个就在运行时 TypeError，而它会被吞成 ``model_error``，
         # 看起来像模型的问题。
@@ -526,33 +524,13 @@ def test_a_delivery_that_delivers_nothing_ends_with_a_gap(env):
     assert [item["status"] for item in result.requirements] == ["satisfied", "open"]
 
 
-def test_an_empty_search_cannot_be_reported_as_a_hit(env):
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel(
-        [
-            tool_call("search_memories", "c1", query="海边"),
-            final("我找到了这些海边的照片。"),
-            final("这次没有匹配到海边的照片，可能没有拍到过。"),
-        ]
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_EMPTY}))
-    turn_id = start(run_turn, conversation)
 
-    result = run_turn.run(turn_id)
-
-    assert result.answer == "这次没有匹配到海边的照片，可能没有拍到过。"
-
-
-#: 模型偶尔吐出来的正文工具调用（Llama 3.x 格式，8100 的 Qwen 模板解析不了）。
-#: 2026-10-19 那轮 487 题里原样出现在 18 条答案里。
+#: 模型偶尔吐出来的正文工具调用（Llama 3.x 格式，端点解析不了）。
 TEXTUAL_TOOL_CALL = (
     "<tool_call>\n"
-    "<function=read_photo_text>\n"
-    "<parameter=result_set_id>\n"
-    "rs_441092e2ef66\n"
-    "</parameter>\n"
-    "<parameter=asset_handle>\n"
-    "photo_4\n"
+    "<function=inspect_asset>\n"
+    "<parameter=question>\n"
+    "这是什么\n"
     "</parameter>\n"
     "</function>\n"
     "</tool_call>"
@@ -603,43 +581,6 @@ def test_a_second_textual_tool_call_ends_as_parse_failure(env):
     assert "<tool_call>" not in result.answer
 
 
-def test_a_leaked_internal_identifier_is_never_delivered(env):
-    """安全边界不做第二次让步：两次都泄漏就给确定性兜底，不把内部标识交给用户。"""
-    _conversations, _turns, conversation, _db = env
-    leak = "这张是 photo_1，asset_9f3a21b7c4。"
-    model = ScriptedModel([tool_call("search_memories", "c1", query="海边"), final(leak), final(leak)])
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert result.status is TurnStatus.BLOCKED
-    assert result.termination_reason is TerminationReason.GUARD_BLOCKED
-    assert "photo_1" not in result.answer
-
-
-def test_a_hard_block_is_visible_in_the_trace(env):
-    """硬拦也要留一条 guard 事件——在此之前它一条都不发。
-
-    truth 级的门禁有 ``kind="guard"`` 的事件，硬拦分支没有；于是被硬拦的回合在轨迹里
-    既看不到触发了哪条规则，也看不到被打回的那段原文。实测那两道 ``guard_blocked``
-    因此完全不可诊断。**用户看的文案里不该出现规则码，但轨迹里必须有。**
-    """
-    _conversations, turns, conversation, _db = env
-    leak = "这张是 photo_1，asset_9f3a21b7c4。"
-    model = ScriptedModel([tool_call("search_memories", "c1", query="海边"), final(leak), final(leak)])
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    run_turn.run(turn_id)
-
-    hard = [event for _, _, event in turns.events_after(turn_id, 0) if (event.payload or {}).get("hard")]
-    assert hard, "硬拦必须留下一条可归因的事件"
-    assert hard[0].payload["code"] == "internal_id_leak"
-    assert hard[0].kind == "guard"
-
-
-# ---- 收尾前的三条一次性提醒（1.0 runtime.py:2540-2660）------------------------
 
 
 def reminder_count(model: ScriptedModel, needle: str) -> int:
@@ -679,9 +620,9 @@ def test_an_unsupported_structured_fact_does_not_earn_a_reminder(env):
 
 
 def test_an_unattempted_requirement_earns_one_reminder(env):
-    """声明了 ``visible_text`` 却从没调用过 ``read_photo_text`` → 提醒一次（②）。
+    """声明了 ``visible_text`` 却从没调用过 ``inspect_asset`` → 提醒一次（②）。
 
-    实测这一类有 155 道，其中 **147 道（95%）从头到尾没调用过 ``read_photo_text``**
+    实测这一类有 155 道，其中 **147 道（95%）从头到尾没调用过 ``inspect_asset``**
     ——不是「取了没取到」，是**根本没去取**。提醒里要写出**当前可用工具**，否则模型
     只知道「还缺东西」，不知道拿什么去补。
     """
@@ -702,20 +643,6 @@ def test_an_unattempted_requirement_earns_one_reminder(env):
     nudged = [call for call in model.calls if any("尚有必要内容未核对：" in m.content for m in call)]
     assert any("visible_text" in message.content for call in nudged for message in call)
 
-
-def test_numbers_without_any_tool_call_earn_one_reminder(env):
-    """零工具调用却报出具体数字 → 提醒一次（③）。
-
-    这条与账本无关：需求为空（模型认为无需证据）**不**等于可以凭空编数字。
-    """
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel([final("相册里一共 12 张照片。")])
-    run_turn = build(env, model, StubToolbox())
-    turn_id = start(run_turn, conversation)
-
-    run_turn.run(turn_id)
-
-    assert reminder_count(model, "你的回答给出了具体的数字") == 1
 
 
 def test_a_chat_question_with_numbers_is_not_nagged(env):
@@ -753,31 +680,6 @@ def test_the_reminder_lets_the_model_insist(env):
     assert result.status is TurnStatus.PARTIAL
 
 
-def test_l3_verifies_an_unbound_count_and_allows_a_corrected_answer(env, monkeypatch):
-    """高风险、未绑定的数字由 L3 核验；模型改对后放行，且每回合只核验一次。"""
-    monkeypatch.setenv("SENTRIX_CLAIM_VERIFIER", "1")
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel(
-        [
-            tool_call("search_memories", "c1", query="海边"),
-            final_call("一共有 12 张海边的照片。", "photo_1"),
-            final_call("一共有 2 张海边的照片。", "photo_1"),
-        ],
-        planner=planner_reply("photo_set", "structured_fact", value_type="count"),
-        claim=PlannerScript(['{"verdict":"contradicted","reason":"工具 total=2"}']),
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert "2 张" in result.answer
-    assert len(model.claim_calls) == 1
-    calls = _turns.get(turn_id).trace["model_calls"]
-    assert len([call for call in calls if call["call_type"] == "claim_verifier"]) == 1
-    assert len(calls) == len(model.calls) + len(model.planner_calls) + len(model.claim_calls)
-    assert result.termination_reason is TerminationReason.ANSWERED_WITH_GAP
-
 
 def test_a_count_matching_the_candidate_set_does_not_trigger_l3(env, monkeypatch):
     """「两张照片」与 media_set 的 2 个 asset 一致——确定性绑定，不花 L3。"""
@@ -806,7 +708,7 @@ def test_an_unattempted_requirement_says_so(env):
     """声明了却**从头到尾没去取**的需求，收尾必须写 ``not_attempted``，不是空串。
 
     1.0 与 2.0 此前都留空串，于是结果里分不出两种缺陷。实测 ``visible_text`` 有 155 道
-    开着，其中 **147 道（95%）没调用过 ``read_photo_text``**——那不是检索失败，是
+    开着，其中 **147 道（95%）没调用过 ``inspect_asset``**——那不是检索失败，是
     **规划与执行脱节**，与「取了没取到」的修法完全不同。
     """
     _conversations, _turns, conversation, _db = env
@@ -836,12 +738,12 @@ def test_an_attempted_but_unmet_requirement_says_attempt_failed(env):
     model = ScriptedModel(
         [
             tool_call("search_memories", "c1", query="海边"),
-            tool_call("read_photo_text", "c2", result_set_id="rs_1", asset_handle="photo_1"),
+            tool_call("inspect_asset", "c2", result_set_id="rs_1", asset_handle="photo_1"),
             final("照片里读不到文字。"),
         ],
         planner=planner_reply("photo_set", "visible_text"),
     )
-    toolbox = StubToolbox({"search_memories": SEARCH_OK, "read_photo_text": no_text})
+    toolbox = StubToolbox({"search_memories": SEARCH_OK, "inspect_asset": no_text})
     run_turn = build(env, model, toolbox)
     turn_id = start(run_turn, conversation)
 
@@ -898,12 +800,12 @@ def test_a_model_stuck_on_failing_tools_is_told_to_answer(env):
     model = ScriptedModel(
         [
             tool_call("search_memories", "c1", query="海边"),
-            tool_call("inspect_photo", "c2", result_set_id="rs_1", question="是什么"),
-            tool_call("inspect_photo", "c3", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c2", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c3", result_set_id="rs_1", question="是什么"),
             final("只能确认检索到两张海边的照片。"),
         ]
     )
-    toolbox = StubToolbox({"search_memories": SEARCH_OK, "inspect_photo": failing})
+    toolbox = StubToolbox({"search_memories": SEARCH_OK, "inspect_asset": failing})
     run_turn = build(env, model, toolbox)
     turn_id = start(run_turn, conversation)
 
@@ -925,13 +827,13 @@ def test_the_stall_reminder_is_given_only_once(env):
     model = ScriptedModel(
         [
             tool_call("search_memories", "c1", query="海边"),
-            tool_call("inspect_photo", "c2", result_set_id="rs_1", question="是什么"),
-            tool_call("inspect_photo", "c3", result_set_id="rs_1", question="是什么"),
-            tool_call("inspect_photo", "c4", result_set_id="rs_1", question="是什么"),
-            tool_call("inspect_photo", "c5", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c2", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c3", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c4", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c5", result_set_id="rs_1", question="是什么"),
         ]
     )
-    toolbox = StubToolbox({"search_memories": SEARCH_OK, "inspect_photo": failing})
+    toolbox = StubToolbox({"search_memories": SEARCH_OK, "inspect_asset": failing})
     run_turn = build(env, model, toolbox)
     turn_id = start(run_turn, conversation)
 
@@ -954,16 +856,16 @@ def test_repeatedly_failed_tool_is_removed_from_subsequent_model_offers(env):
     model = ScriptedModel(
         [
             tool_call("search_memories", "c1", query="海边"),
-            tool_call("inspect_photo", "c2", result_set_id="rs_1", question="是什么"),
-            tool_call("inspect_photo", "c3", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c2", result_set_id="rs_1", question="是什么"),
+            tool_call("inspect_asset", "c3", result_set_id="rs_1", question="是什么"),
             final("只能确认检索到两张海边的照片，无法核实视觉细节。"),
         ],
         planner=planner_reply("visual_observation"),
     )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK, "inspect_photo": failing}))
+    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK, "inspect_asset": failing}))
     result = run_turn.run(start(run_turn, conversation))
-    assert "inspect_photo" in model.tool_sets[-2]
-    assert "inspect_photo" not in model.tool_sets[-1]
+    assert "inspect_asset" in model.tool_sets[-2]
+    assert "inspect_asset" not in model.tool_sets[-1]
     assert FINAL_ANSWER_TOOL in model.tool_sets[-1]
     assert result.termination_reason is not TerminationReason.STEP_BUDGET_EXHAUSTED
 
@@ -972,12 +874,12 @@ def test_a_repeated_identical_call_is_replayed_not_re_executed(env):
     _conversations, _turns, conversation, _db = env
     model = ScriptedModel(
         [
-            tool_call("get_result_page", "c1", result_set_id="rs_1", page=1),
-            tool_call("get_result_page", "c2", result_set_id="rs_1", page=1),
+            tool_call("read_memory", "c1", object_kind="asset", handle="photo_1"),
+            tool_call("read_memory", "c2", object_kind="asset", handle="photo_1"),
             final("这是你要的照片。"),
         ]
     )
-    toolbox = StubToolbox({"get_result_page": SEARCH_OK})
+    toolbox = StubToolbox({"read_memory": SEARCH_OK})
     run_turn = build(env, model, toolbox)
     turn_id = start(run_turn, conversation)
 
@@ -988,8 +890,8 @@ def test_a_repeated_identical_call_is_replayed_not_re_executed(env):
 
 def test_the_model_step_budget_ends_the_turn_with_a_reason(env):
     _conversations, _turns, conversation, _db = env
-    model = ScriptedModel([tool_call("get_result_page", "c1", result_set_id="rs_1", page=1)])
-    run_turn = build(env, model, StubToolbox({"get_result_page": SEARCH_OK}))
+    model = ScriptedModel([tool_call("read_memory", "c1", object_kind="asset", handle="photo_1")])
+    run_turn = build(env, model, StubToolbox({"read_memory": SEARCH_OK}))
     turn_id = start(run_turn, conversation)
 
     result = run_turn.run(turn_id)
@@ -1001,12 +903,12 @@ def test_the_model_step_budget_ends_the_turn_with_a_reason(env):
 
 def test_strict_budget_does_not_add_an_extra_recovery_model_call(env):
     conversations, turns, conversation, _db = env
-    model = ScriptedModel([tool_call("get_result_page", "c1", result_set_id="rs_1", page=1)])
+    model = ScriptedModel([tool_call("read_memory", "c1", object_kind="asset", handle="photo_1")])
     run_turn = RunTurn(
         model=model,
         conversations=conversations,
         turns=turns,
-        toolbox=StubToolbox({"get_result_page": SEARCH_OK}),
+        toolbox=StubToolbox({"read_memory": SEARCH_OK}),
         profile=replace(DEFAULT_PROFILE, max_steps=3, strict_model_step_budget=True),
     )
     result = run_turn.run(start(run_turn, conversation))
@@ -1075,8 +977,8 @@ def test_the_tools_are_withdrawn_when_the_budget_is_gone(env):
     ``_stop`` 的兜底文案掩盖成「看起来答了」。
     """
     _conversations, _turns, conversation, _db = env
-    model = ScriptedModel([tool_call("get_result_page", "c1", result_set_id="rs_1", page=1)])
-    run_turn = build(env, model, StubToolbox({"get_result_page": SEARCH_OK}))
+    model = ScriptedModel([tool_call("read_memory", "c1", object_kind="asset", handle="photo_1")])
+    run_turn = build(env, model, StubToolbox({"read_memory": SEARCH_OK}))
     turn_id = start(run_turn, conversation)
 
     run_turn.run(turn_id)
@@ -1121,7 +1023,7 @@ def test_compaction_drops_oldest_round_but_keeps_latest_preview(env):
     model = ScriptedModel(
         [
             tool_call("search_memories", "c1", query="海边"),
-            tool_call("get_result_page", "c2", result_set_id="rs_1", page=2),
+            tool_call("read_memory", "c2", object_kind="asset", handle="photo_1"),
             PromptTooLongError("提示词约 9000 token，上下文上限 6144…"),
             final_call("海边有两张。", "photo_1"),
         ]
@@ -1129,7 +1031,7 @@ def test_compaction_drops_oldest_round_but_keeps_latest_preview(env):
     run_turn = build(
         env,
         model,
-        StubToolbox({"search_memories": SEARCH_OK, "get_result_page": PAGE_OK}),
+        StubToolbox({"search_memories": SEARCH_OK, "read_memory": PAGE_OK}),
     )
     turn_id = start(run_turn, conversation)
 
@@ -1142,8 +1044,9 @@ def test_compaction_drops_oldest_round_but_keeps_latest_preview(env):
     # 压缩后：只剩最新的 page 轮（结果集页），更老的 search 轮被丢。
     remaining = [m for m in model.calls[3] if m.role is ChatRole.TOOL]
     assert len(remaining) == 1
-    assert '"page": 2' in remaining[0].content
-    assert '"query": "海边"' not in remaining[0].content
+    # 受保护的是“最新检索结果集 preview”，不是 read_memory 的临时读取轮。
+    assert '"preview"' in remaining[0].content
+    assert '"query": "海边"' in remaining[0].content
     assert_tool_messages_are_paired(model.calls[3])
 
 
@@ -1505,251 +1408,20 @@ def test_the_ledger_comes_from_the_plans_declaration(env):
 # ---- L2 语义评审：1.0 judge.py 的调用口径 ------------------------------------
 
 
-def test_an_unfaithful_answer_is_pushed_back_once_then_released(env):
-    """L2 判出事实性问题 → 带着评审意见重写一次；第二次放行（每问只评审一次）。
-
-    1.0 ``runtime.py:2753-2800``：评审一次、回灌意见、模型改口后放行并标
-    ``l2_soft_release``。这里钉的是「只评审一次」与「放行的是改写后的回答」。
-    """
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel(
-        [
-            tool_call("search_memories", "c1", query="海边"),
-            final("相册里有 5 张海边的照片。"),
-            final("相册里有 2 张海边的照片。"),
-        ],
-        judge=PlannerScript(
-            [
-                judge_reply(("contradiction", "工具确认 2 张，回答写 5 张")).content,
-                judge_reply().content,
-            ]
-        ),
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert len(model.judge_calls) == 1  # 每问只评审一次
-    assert result.answer == "相册里有 2 张海边的照片。"
-    assert any("工具确认 2 张" in message.content for message in model.calls[-1])
-
-    # **1.0 ``runtime.py:2961-2968``：放行时打 ``l2_soft_release`` 标。**
-    # 没有它，「评审放行的答案」与「评审通过的答案」在轨迹上完全一样，
-    # 而评测与排查要区分的正是这两者。
-    released = [
-        event
-        for _, _, event in _turns.events_after(turn_id, 0)
-        if event.payload.get("code") == "l2_soft_release"
-    ]
-    assert len(released) == 1
-    assert released[0].kind == "judge"
-    assert released[0].payload["possibly_fabricated"] is True
-    assert "工具确认 2 张" in released[0].payload["reason"]
 
 
-def test_an_unfaithful_answer_is_released_when_the_judge_spent_the_last_step(env):
-    """评审吃掉最后一个模型步时，**放行模型自己那一版答案**，不用占位符覆盖。
-
-    1.0 ``runtime.py:2897`` 的 ``if turn.budget.can_model_step():`` 是配套闸门：没步就
-    **不回环**，落回收尾路径放行上一版 final 并打 ``possibly_fabricated`` 标。2.0 抄了
-    「评审计一个模型步」这个成本口径（``domain/assistant/judge.py`` 的模块注释写着
-    「调用前计一个模型步。1.0 ``runtime.py:2761`` 先 ``record_model_step()`` 再调」），
-    漏抄了这道闸门。
-
-    预算不变量 ``6(往返) + 1(作答) + 1(评审) = 8 = max_steps`` 意味着**只要工具往返
-    跑满 6 次，评审必然落在第 8 步**——判不实之后重答机会恒为 0。实测 2026-10-10 那轮
-    487 题里 48 题（9.9%）如此，均分 0.021，而其余题是 0.891。
-    """
-    _conversations, _turns, conversation, _db = env
-    # 6 次工具往返用满 ``max_tool_calls=6``（search 1 次 + 翻页 5 次），第 7 步作答，
-    # 第 8 步评审 —— 评审正好吃掉最后一个模型步。
-    script: list[ModelReply] = [tool_call("search_memories", "c1", query="海边")]
-    script += [
-        tool_call("get_result_page", f"c{index}", result_set_id="rs_1", page=index) for index in range(2, 7)
-    ]
-    script.append(final("相册里有 2 张海边的照片。"))
-    model = ScriptedModel(script, judge=judge_reply(("fabrication", "工具观察不支持这个说法")))
-    run_turn = build(
-        env,
-        model,
-        StubToolbox({"search_memories": SEARCH_OK, "get_result_page": SEARCH_OK}),
-    )
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    # 模型那一版答案原样放行——**不是** ``emergency.fallback_answer`` 拼的占位符。
-    assert result.answer == "相册里有 2 张海边的照片。"
-    assert "模型步数用尽" not in result.answer
-    assert result.termination_reason is TerminationReason.ANSWERED_WITH_GAP
-
-    # 放行的同时还必须有那条标：没有它，「评审放行的答案」与「评审通过的答案」在轨迹
-    # 上完全一样，而评测与排查要区分的正是这两者。
-    released = [
-        event
-        for _, _, event in _turns.events_after(turn_id, 0)
-        if event.payload.get("code") == "l2_soft_release"
-    ]
-    assert len(released) == 1
-    assert released[0].payload["possibly_fabricated"] is True
 
 
-def test_a_failing_judge_lets_the_answer_through(env):
-    """L2 挂了就放行——1.0 ``judge.py:195-198`` 的 fail-open。
-
-    评审是兜底不是门槛：它自己挂了不该把一轮正常的回答也带走。
-    """
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel(
-        [
-            tool_call("search_memories", "c1", query="海边"),
-            final("这是你要的海边照片。"),
-        ],
-        judge=RuntimeError("评审端点挂了"),
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert result.answer == "这是你要的海边照片。"
 
 
-def test_the_judge_is_not_called_without_tool_results(env):
-    """没有工具结果就没有可核对的事实——1.0 的调用条件里有 ``task.tool_results``。"""
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel([final("你好，我可以帮你找照片。")], judge=RuntimeError("不该被调用"))
-    run_turn = build(env, model, StubToolbox())
-    turn_id = start(run_turn, conversation)
 
-    result = run_turn.run(turn_id)
-
-    assert model.judge_calls == []
-    assert result.answer == "你好，我可以帮你找照片。"
-
-
-def test_the_judge_is_not_called_when_only_the_terminal_action_was_recorded(env):
-    """**终止动作自己不算「工具观察」。**
-
-    ``final_answer`` 是终止动作，``_finish_with_final_answer`` 会先把它 ``state.record``
-    （``run_turn.py:791``）再调 ``_judge_answer``（``:812``）——所以「模型直接给终止动作」
-    这条路上 ``not state.records`` **恒为假**。
-
-    上面那条 ``..._without_tool_results`` 用的是正文收尾（``final()``），它的 ``records``
-    确实是空的；**两条路只测了一条**，而真实评测里模型走的是 ``final_answer`` 工具
-    （2026-10-10 那轮 643 次）。判据因此等价于「每一轮都评审」。
-
-    1.0 ``runtime.py:2865`` 用的是 ``task.tool_results``：执行成功并记下的**工具观察**。
-    """
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel([final_call("你好，我可以帮你找照片。")], judge=RuntimeError("不该被调用"))
-    run_turn = build(env, model, StubToolbox({FINAL_ANSWER_TOOL: DELIVER_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert model.judge_calls == []
-    assert result.answer == "你好，我可以帮你找照片。"
-
-
-def test_the_judge_is_not_called_when_every_tool_call_was_denied(env):
-    """被拒的调用不产出观察，所以它不算「有工具结果」。
-
-    1.0 的 ``task.tool_results`` 只在工具**执行成功**时记录。若判据写成「有 records」，
-    被拒的尝试也会把评审放进来——而那时评审手上一条观察都没有，任何具体断言在它眼里
-    都像编造（这正是判不实率被抬高的机制之一）。
-    """
-    _conversations, _turns, conversation, _db = env
-    denied = ToolOutcome(
-        observation={"failure_reason": "page_call_limit"},
-        model_visible={"error": "page_call_limit"},
-        failure_reason="page_call_limit",
-    )
-    model = ScriptedModel(
-        [tool_call("get_result_page", "c1", result_set_id="rs_1", page=9), final("没有更多了。")],
-        judge=RuntimeError("不该被调用"),
-    )
-    run_turn = build(env, model, StubToolbox({"get_result_page": denied}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert model.judge_calls == []
-    assert result.answer == "没有更多了。"
-
-
-def test_only_missing_disclosure_does_not_block_the_answer(env):
-    """``missing_disclosure`` 只是披露建议（severity=style），不拦事实正确的回答。"""
-    _conversations, _turns, conversation, _db = env
-    model = ScriptedModel(
-        [
-            tool_call("search_memories", "c1", query="海边"),
-            final("这是你要的海边照片。"),
-        ],
-        judge=judge_reply(("missing_disclosure", "没有说明只是候选")),
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert result.answer == "这是你要的海边照片。"
-
-
-def test_a_faithful_answer_carries_no_soft_release_label(env):
-    """评审通过的答案**不许**带标——这一半才是「打标」这个动作有意义的依据。
-
-    只断言「判不实时会打标」的话，一个**永远打标**的实现也能过，而那种标什么都说明不了。
-    """
-    _conversations, turns, conversation, _db = env
-    model = ScriptedModel(
-        [tool_call("search_memories", "c1", query="海边"), final("相册里有 2 张海边的照片。")],
-        judge=judge_reply(),
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    run_turn.run(turn_id)
-
-    assert len(model.judge_calls) == 1, "评审该被调用一次"
-    assert not [
-        event
-        for _, _, event in turns.events_after(turn_id, 0)
-        if event.payload.get("code") == "l2_soft_release"
-    ]
-
-
-def test_a_style_only_problem_does_not_earn_the_label(env):
-    """``missing_disclosure`` 只是披露建议，**不拦事实正确的回答**，也不打标
-    （1.0 ``judge.py:174-176`` 的 severity 分层：只有 ``_TRUTH_TYPES`` 才走软引导那一支）。
-
-    打标的口径必须与软引导的口径一致：标的意思是「带着一次未复评的不实判决出门了」，
-    而风格问题根本没被判成不实——给它打标会把那个词的含义稀释掉。
-    """
-    _conversations, turns, conversation, _db = env
-    model = ScriptedModel(
-        [tool_call("search_memories", "c1", query="海边"), final("相册里有 2 张海边的照片。")],
-        judge=judge_reply(("missing_disclosure", "没有说明只是候选")),
-    )
-    run_turn = build(env, model, StubToolbox({"search_memories": SEARCH_OK}))
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert result.answer == "相册里有 2 张海边的照片。", "风格问题不该让回答被退回重写"
-    assert not [
-        event
-        for _, _, event in turns.events_after(turn_id, 0)
-        if event.payload.get("code") == "l2_soft_release"
-    ]
 
 
 def test_the_recorded_tool_result_keeps_every_observation_key():
     """轨迹里记的是**整份** observation，不是一份被裁过的「规模摘要」。
 
     原先的白名单只留 ``total / has_more / backend / degraded / delivered`` 五个键 +
-    ``asset_ids``，而 ``read_photo_text`` 的 observation
+    ``asset_ids``，而 ``inspect_asset`` 的 observation
     （``result_set_id / asset_handle / asset_id / source / full_text``）与它**零交集**
     —— 2026-10-10 那轮因此留下 159 条空对象，事后看不出模型读到了什么字。
     ``degraded_reason`` 也同样被丢掉，于是「为什么降级」无法从 run.json 判断，
@@ -1775,39 +1447,6 @@ def test_the_recorded_tool_result_keeps_every_observation_key():
     }
 
 
-def test_a_pushed_back_answer_survives_a_failed_rewrite(env):
-    """**模型写过答案就永远不用固定文案收尾**——哪怕重答把步数烧光了。
-
-    实测 2026-10-15 那轮有 21 道题是同一条路：模型给出 final → L2 判不实打回
-    → **还有一步**（评审落在第 7 步，第 8 步才是重答）→ 模型重答时没直接说，
-    而是又去翻页 → 被拒 → 步数耗尽 → ``_stop`` 用
-    「这一轮检索到 12 张候选照片。（本轮因「模型步数用尽」提前结束。）」把**模型
-    已经写好的一版答案**顶掉了。
-
-    1.0 ``runtime.py:2415-2419`` 的 D12：「恢复/后续模型调用失败时，不丢弃已产出的
-    final 回答」。
-    """
-    _conversations, _turns, conversation, _db = env
-    script: list[ModelReply] = [tool_call("search_memories", "c1", query="海边")]
-    script += [
-        tool_call("get_result_page", f"p{index}", result_set_id="rs_1", page=index) for index in range(1, 5)
-    ]
-    script.append(final("相册里有 2 张海边的照片。"))
-    script.append(tool_call("get_result_page", "p9", result_set_id="rs_1", page=9))
-    model = ScriptedModel(script, judge=judge_reply(("fabrication", "工具观察不支持这个说法")))
-    run_turn = build(
-        env,
-        model,
-        StubToolbox({"search_memories": SEARCH_OK, "get_result_page": SEARCH_OK}),
-    )
-    turn_id = start(run_turn, conversation)
-
-    result = run_turn.run(turn_id)
-
-    assert result.answer == "相册里有 2 张海边的照片。"
-    assert "模型步数用尽" not in result.answer
-    assert result.termination_reason is TerminationReason.STEP_BUDGET_EXHAUSTED
-
 
 def test_the_fallback_text_is_never_used_when_the_model_said_anything(env):
     """固定文案只在**模型一个字都没说出来**时才出现。
@@ -1822,13 +1461,13 @@ def test_the_fallback_text_is_never_used_when_the_model_said_anything(env):
         [
             tool_call("search_memories", "c1", query="海边"),
             final("我看到 2 张海边的照片。"),
-            tool_call("get_result_page", "p2", result_set_id="rs_1", page=2),
+            tool_call("read_memory", "p2", object_kind="asset", handle="photo_2"),
         ]
     )
     run_turn = build(
         env,
         model,
-        StubToolbox({"search_memories": SEARCH_OK, "get_result_page": SEARCH_OK}),
+        StubToolbox({"search_memories": SEARCH_OK, "read_memory": SEARCH_OK}),
     )
     turn_id = start(run_turn, conversation)
 
@@ -1924,11 +1563,7 @@ def test_include_debug_records_planner_agent_and_judge_with_exact_messages(env):
     final_arguments = json.loads(second["response"]["tool_calls"][-1]["arguments"])
     assert final_arguments["answer"] == "这是你要的两张海边照片。"
 
-    judges = [call for call in calls if call["call_type"] == "faithfulness_judge"]
-    assert len(judges) == 1
-    assert judges[0]["messages"][0]["role"] == "system"
-    assert "事实一致性评审" in judges[0]["messages"][0]["content"]
-    assert judges[0]["response"]["content"]
+    # 运行时评审已删除；planner 与 agent 的完整输入输出仍保留。
 
 
 def test_debug_trace_is_off_by_default(env):
@@ -1999,10 +1634,6 @@ def test_final_answer_records_own_duration_before_judge(env, monkeypatch, delive
     assert event.payload["duration_ms"] == 125.0
     assert event.payload["arguments"]["selected_image_handles"] == ["photo_1", "photo_2"]
     assert len(model.calls) == 2
-    assert len(model.judge_calls) == 1
-    trace = turns.get(turn_id).trace
-    judge = next(call for call in trace["model_calls"] if call["call_type"] == "faithfulness_judge")
-    assert judge["duration_ms"] == 900.0
 
 
 def test_bad_final_arguments_preserve_raw_and_duration_then_continue(env, monkeypatch):

@@ -136,10 +136,10 @@ def make_result_set(count: int) -> ResultSet:
 
 
 def test_the_first_page_holds_one_page():
-    """2026-10-27：生产固定 6 张。检索给多少就展示多少，一页给全。"""
+    """页宽是协议参数，不再是生产固定的 6；页面只返回本页对象。"""
     page = make_result_set(2 * PAGE_SIZE).first_page()
 
-    assert PAGE_SIZE == 6
+    assert PAGE_SIZE >= 1
     assert page.page == 1
     assert [entry.handle for entry in page.entries] == [f"photo_{i}" for i in range(1, PAGE_SIZE + 1)]
     assert page.total == 2 * PAGE_SIZE

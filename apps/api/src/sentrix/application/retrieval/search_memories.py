@@ -81,7 +81,7 @@ class SearchMemories:
         self._retrieval = retrieval
         self._lexical = lexical
         self._observations = observations
-        self._events = events
+        self._event_repository = events
         self._event_search = event_search
         self._people = people
         self._faces = faces
@@ -461,7 +461,9 @@ class SearchMemories:
             observations = self._observations.list_by_asset(asset_id)
             if not observations:
                 continue
-            mapping = self._events.events_for_observations([item.id for item in observations])
+            mapping = self._event_repository.events_for_observations(
+                [item.id for item in observations]
+            )
             for event_ids in mapping.values():
                 for event_id in event_ids:
                     ranks.setdefault(event_id, rank)

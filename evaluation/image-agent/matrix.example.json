@@ -1,0 +1,62 @@
+{
+  "photobench_base_url": "http://127.0.0.1:8772/api/v1",
+  "seed": 20261125,
+  "bootstrap": 10000,
+  "migrations_dir": "apps/api/src/sentrix/infrastructure/persistence/migrations",
+  "instances": {
+    "doubao": {
+      "api_url": "http://192.168.1.119:8291",
+      "scopes": {
+        "atm": "atm-full-doubao-20261124",
+        "pb": "photobench-album3-doubao-v2-20261125"
+      },
+      "db_paths": {
+        "atm": "/home/asus/benchmarks/sentrix-atm-memory-20261124/doubao-full/data/sentrix.db",
+        "pb": "/home/asus/benchmarks/sentrix-atm-memory-20261124/doubao-full/data/sentrix.db"
+      },
+      "build_model": "doubao-seed-2.1-lite",
+      "answer_model": "doubao-seed-2.1-lite"
+    },
+    "qwen": {
+      "api_url": "http://192.168.1.119:8292",
+      "scopes": {
+        "atm": "atm-full-qwen-20261124"
+      },
+      "db_paths": {
+        "atm": "/home/asus/benchmarks/sentrix-atm-memory-20261124/qwen-full/data/sentrix.db"
+      },
+      "build_model": "qwen3.8-flash",
+      "answer_model": "qwen3.8-flash"
+    }
+  },
+  "qa": {
+    "atm": {
+      "album_id": "atm-bench-media",
+      "album_dir": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media",
+      "qa_set": "atm-media-main-631q",
+      "path": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media/qa/atm-media-main-631q.jsonl",
+      "expected_pure_image": 581,
+      "derived_set": "atm-media-main-581q"
+    },
+    "pb": {
+      "album_id": "album3-max-video10",
+      "album_dir": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/album3-max-video10",
+      "qa_set": "image-related-1115q",
+      "path": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/album3-max-video10/qa/image-related-1115q.jsonl",
+      "expected_pure_image": 1087,
+      "derived_set": "image-related-1087q"
+    }
+  },
+  "combos": [
+    { "id": "D-ATM", "instance": "doubao", "qa": "atm" },
+    { "id": "D-PB", "instance": "doubao", "qa": "pb" },
+    { "id": "Q-ATM", "instance": "qwen", "qa": "atm" }
+  ],
+  "migration": {
+    "source_db": "/home/asus/benchmarks/sentrix-atm-memory-20261124/eval/P0/freeze/qwen-snapshot.db",
+    "online_db": "/home/asus/benchmarks/sentrix-atm-memory-20261124/qwen-full/data/sentrix.db",
+    "work_dir": "/home/asus/benchmarks/sentrix-atm-memory-20261124/eval/P0/migration/work"
+  },
+  "verify_runs": [],
+  "comparisons": []
+}

@@ -36,6 +36,8 @@ from pathlib import Path
 from typing import Any
 
 from sentrix.application.assistant.query_memory_facts import QueryMemoryFacts
+from sentrix.application.assistant.tool_outcome import ToolOutcome, failure
+from sentrix.application.assistant.tool_reads import MemoryReadTools
 from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, RetrieveEvidence
 from sentrix.application.retrieval.retrieve_graph import graph_direction, graph_intent
 from sentrix.domain.assistant.evidence_binding import fact_value_type
@@ -280,6 +282,10 @@ class AssistantToolbox:
             return self._reads.read(arguments, scope_id=scope_id)
         if name == "inspect_asset" and self._reads is not None:
             return self._reads.inspect(arguments, scope_id=scope_id)
+        if name == "read_source_text":
+            # 历史结果集/文本来源的读取适配：不进入模型工具表，仅供旧 run 与内部调用。
+            # 未来文本模态接入时会合并进 read_memory 的 source 投影。
+            return self._read_source_text(arguments, scope_id=scope_id)
         if name == "get_person_profile":
             return self._person(
                 arguments,

@@ -1373,7 +1373,7 @@ def test_model_deploy_points_sentrix_at_the_requested_endpoint():
     """
     process = FakeSentrixProcess(current="http://127.0.0.1:8100/v1")
     execution, _client, _writer, _lifecycle, _albums = _execution(sentrix_switch=SentrixModelSwitch(process))
-    state = execution.execute(_request(model_base_url="http://127.0.0.1:8100/v1"))
+    state = execution.execute(_request(model_base_url="http://127.0.0.1:8100/v1", switch_model=True))
     gamma = state["phases"]["model_deploy"]["gamma_sync"]
     assert process.endpoint_reads == 1
     assert gamma["endpoint"] == "http://127.0.0.1:8100/v1"
@@ -1387,7 +1387,11 @@ def test_the_managed_branch_also_points_sentrix_at_the_new_model():
     process = FakeSentrixProcess(current="http://old:8100/v1")
     execution, _client, _writer, _lifecycle, _albums = _execution(sentrix_switch=SentrixModelSwitch(process))
     state = execution.execute(
-        _request(manager_url="http://manager:8500", model_base_url="http://127.0.0.1:8100/v1")
+        _request(
+            manager_url="http://manager:8500",
+            model_base_url="http://127.0.0.1:8100/v1",
+            switch_model=True,
+        )
     )
     phase = state["phases"]["model_deploy"]
     assert phase["status"] == "done"
@@ -1405,7 +1409,7 @@ def test_a_restart_that_fails_fails_the_model_deploy_phase():
     """
     process = FakeSentrixProcess(current="", restart_ok=False, restart_error="port 8191 busy")
     execution, _client, _writer, _lifecycle, _albums = _execution(sentrix_switch=SentrixModelSwitch(process))
-    state = execution.execute(_request(model_base_url="http://127.0.0.1:8100/v1"))
+    state = execution.execute(_request(model_base_url="http://127.0.0.1:8100/v1", switch_model=True))
     assert process.restarts == ["http://127.0.0.1:8100/v1"]
     assert state["status"] == "failed"
     assert state["failed_phase"] == "model_deploy"
@@ -1414,7 +1418,7 @@ def test_a_restart_that_fails_fails_the_model_deploy_phase():
 def test_without_a_controller_the_step_is_recorded_as_not_wired():
     """没装配控制器时如实记「未装配」——**不假装同步过**（S9b-2 的占位就是这么处理的）。"""
     execution, _client, _writer, _lifecycle, _albums = _execution()
-    state = execution.execute(_request(model_base_url="http://127.0.0.1:8100/v1"))
+    state = execution.execute(_request(model_base_url="http://127.0.0.1:8100/v1", switch_model=True))
     gamma = state["phases"]["model_deploy"]["gamma_sync"]
     assert gamma["ok"] is False
     assert "not wired" in gamma["error"]
@@ -1820,8 +1824,11 @@ def test_reuse_synchronizes_product_without_touching_model_lifecycle():
             manager_url="http://manager",
         )
     )
-    assert process.restarts == ["http://127.0.0.1:8106/v1"]
-    assert state["phases"]["model_deploy"]["gamma_sync"]["ok"] is True
+    # reuse 不请求切换：不重启、不换端点；生命周期也不动。
+    assert process.restarts == []
+    gamma = state["phases"]["model_deploy"]["gamma_sync"]
+    assert gamma["restarted"] is False
+    assert gamma["reason"] == "model_switch_not_requested"
     assert not any(name in {"start", "stop"} for name, _ in lifecycle.calls)
 
 

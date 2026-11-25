@@ -1691,6 +1691,16 @@ class RunTurn:
         # 从不因此拒绝那个 final。
         return self._finalize_answer(session, messages, answer)
 
+    @staticmethod
+    def _finish_answer(session: _Session) -> None:
+        """每个出口自己声明为什么结束；不留空原因给外层兜底。"""
+        reason = (
+            TerminationReason.ANSWERED
+            if session.ledger.is_complete
+            else TerminationReason.ANSWERED_WITH_GAP
+        )
+        session.state.finish(reason)
+
     def _finalize_answer(
         self, session: _Session, messages: Sequence[ChatMessage], answer: str
     ) -> str | None:
@@ -1705,9 +1715,11 @@ class RunTurn:
             return self._stop(session, TerminationReason.PARSE_FAILURE)
         self._remember_answer(session, text)
         if session.final_reminder_issued:
+            self._finish_answer(session)
             return text
         state = session.state
         if state.model_steps >= 2 and not state.can_step():
+            self._finish_answer(session)
             return text
         open_requirements = [
             item
@@ -1718,17 +1730,21 @@ class RunTurn:
                 EvidenceType.PHOTO_IDENTITY,
                 EvidenceType.PERSON_PROFILE,
                 EvidenceType.STRUCTURED_FACT,
+                EvidenceType.VISIBLE_TEXT,
+                EvidenceType.VISUAL_OBSERVATION,
             }
         ]
         if not open_requirements:
+            self._finish_answer(session)
             return text
         attempted = _attempted_evidence_types(state)
         actionable = [item for item in open_requirements if item.evidence_type not in attempted]
         if not actionable:
+            self._finish_answer(session)
             return text
         session.final_reminder_issued = True
         session.pending_reminder = (
-            "还有必要内容未核对："
+            "尚有必要内容未核对："
             + "；".join(item.description for item in actionable[:3])
             + "。可用当前工具补查；确实取不到就说明缺口，不要猜测。"
         )
