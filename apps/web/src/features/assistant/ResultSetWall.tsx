@@ -41,7 +41,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function pageNumber(
-  event: AssistantProgressEvent,
   payload: Record<string, unknown>,
   result: Record<string, unknown>,
 ): number {
@@ -101,7 +100,7 @@ export function resultSetFromEvents(events: AssistantProgressEvent[]): ResultSet
       typeof result.total === "number" && result.total >= 0
         ? Math.floor(result.total)
         : objects.length;
-    const page = pageNumber(event, payload, result);
+    const page = pageNumber(payload, result);
     const pageSize =
       typeof result.page_size === "number" && result.page_size > 0
         ? Math.floor(result.page_size)
