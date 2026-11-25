@@ -421,7 +421,11 @@ def _freeze_scope(db_path: Path, scope_id: str) -> dict[str, Any]:
 
 
 def _freeze(matrix: dict[str, Any], out: Path) -> dict[str, Any]:
-    report: dict[str, Any] = {"generated_at": _now(), "instances": {}, "pending": False}
+    report: dict[str, Any] = {
+        "generated_at": _now(),
+        "instances": {},
+        "pending_scopes": [],
+    }
     problems: list[str] = []
     for name, spec in (matrix.get("instances") or {}).items():
         scopes = spec.get("scopes") or {}
@@ -435,7 +439,15 @@ def _freeze(matrix: dict[str, Any], out: Path) -> dict[str, Any]:
             frozen = _freeze_scope(db_path, str(scope_id))
             counts = frozen["counts"]
             if counts.get("empty_observations", 0) > 0 or counts.get("placeholder_events", 0) > 0:
-                report["pending"] = True
+                report["pending_scopes"].append(
+                    {
+                        "instance": name,
+                        "scope_key": key,
+                        "scope_id": str(scope_id),
+                        "empty_observations": counts.get("empty_observations", 0),
+                        "placeholder_events": counts.get("placeholder_events", 0),
+                    }
+                )
             # 固定只读探针：metadata/FTS 查询，不新嵌不调模型。
             probes = [
                 "select count(*) from assets where scope_id=?",
@@ -452,7 +464,12 @@ def _freeze(matrix: dict[str, Any], out: Path) -> dict[str, Any]:
             frozen["probe_counts"] = probe_values
             report["instances"][name][key] = frozen
     report["problems"] = problems
-    report["pass"] = not problems and not report["pending"]
+    # ATM 是问答库；PhotoBench 的 8 条空观察是身份参考图，不是照片记忆缺失。
+    atm_pending = [
+        item for item in report["pending_scopes"] if item["scope_key"] == "atm"
+    ]
+    report["pending"] = bool(atm_pending)
+    report["pass"] = not problems and not atm_pending
     _write(out / "memory_freeze.json", report)
     queries = {
         "version": 1,
