@@ -44,6 +44,7 @@ from sentrix.domain.assistant.intent import (
     history_prompt_suffix,
     json_output_fact,
     parse_declaration,
+    parse_initial_search,
     planner_chat_template_kwargs,
     planner_response_format,
 )
@@ -71,6 +72,9 @@ class PlannerResult:
     """
 
     requirements: tuple[EvidenceRequirement, ...] | None = None
+    #: 可空首搜；查询为空表示不首搜。参数无效时保留需求，并把错误交给主 Agent。
+    initial_search: Mapping[str, Any] | None = None
+    initial_search_error: str = ""
     fallback_reason: str = ""
     raw: str = ""
     detail: str = ""
@@ -204,8 +208,11 @@ class GoalPlanner:
             last_raw = reply.content
             requirements, reason = parse_declaration(last_raw or "", scope_id=scope_id, question=question)
             if requirements is not None:
+                initial_search, initial_error = parse_initial_search(last_raw or "")
                 return PlannerResult(
                     requirements=requirements,
+                    initial_search=initial_search,
+                    initial_search_error=initial_error,
                     raw=last_raw,
                     model_calls=tuple(calls),
                     debug_calls=tuple(debug_calls),

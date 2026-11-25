@@ -78,11 +78,9 @@ class ToolPolicy:
                 action=ToolAction.DENY, code="bad_arguments", reason=f"参数不是合法 JSON：{error}"
             )
 
-        # 读取候选的工具由后端注入本轮结果集 ID。
-        # 即使非严格模式下模型额外写了一个 ID，也以当前回合状态覆盖。
+        # 句柄解析在工具 handler 内完成（它持有本回合的句柄索引）；
+        # 不再把旧 result_set_id 参数注入给所有读取工具。
         arguments = dict(arguments)
-        if call.name in {"inspect_photo", "read_photo_text", "query_photo_people", "read_source_text"}:
-            arguments["result_set_id"] = state.current_result_set_id or ""
 
         # **「缺」的判据是「键不在 / 是 null / 是空串」，不是「falsy」。**
         #

@@ -99,6 +99,11 @@ person 只填所问事实的主体或要求出镜的人，保留原姓名或别�
 不同人物的独立问题用各自的需求；不把排除的人、拍摄者或尚待识别的人写成人物筛选。
 任何字段都禁止输出 <...> 占位符；scope 里禁止写“未知”“unknown”“n/a”。
 
+另外在 declaration.initial_search 里给出**可空的首搜**（与正式检索同义）：
+- 需要先找照片/事件时填 query（用户问题里的实词）与 granularity（event 或 asset）；不需要首搜时 query 填空串。
+- 首搜参数无效不会丢掉已声明的需求，主 Agent 会自行修正；不要把“打算检索”写成一条证据需求。
+- 首搜只执行一次；之后主 Agent 仍可补查、改词或换粒度。
+
 只声明回答问题所必需的最小证据集合，不要把检索步骤本身当成答案证据。规则：
 - goal 用简体中文并保留完整语义（英文 goal 会让检索与中文描述失配）。
 {source_rule}
@@ -252,8 +257,18 @@ def planner_response_format(*, has_source_text: bool = False) -> dict[str, Any]:
                                 "minItems": MIN_REQUIREMENTS,
                                 "items": requirement,
                             },
+                            "initial_search": {
+                                "type": "object",
+                                "properties": {
+                                    "query": string,
+                                    "granularity": {"type": "string", "enum": ["event", "asset"]},
+                                    "limit": {"type": "integer"},
+                                },
+                                "required": ["query", "granularity", "limit"],
+                                "additionalProperties": False,
+                            },
                         },
-                        "required": ["goal", "requirements"],
+                        "required": ["goal", "requirements", "initial_search"],
                         "additionalProperties": False,
                     },
                 },
@@ -524,6 +539,41 @@ def parse_declaration(
     if len(requirements) < MIN_REQUIREMENTS:
         return None, "no_requirements"
     return tuple(requirements), ""
+
+
+def parse_initial_search(raw: str) -> tuple[dict[str, Any] | None, str]:
+    """从规划原文里取 ``initial_search``。
+
+    与需求解析分开校验：规划有效但首搜参数无效时，保留需求，把参数问题交主 Agent 修正。
+    返回 ``(原始参数字典或 None, 错误码)``；查询为空表示“不首搜”。
+    """
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, "invalid_planner_action"
+    declaration = payload.get("declaration") if isinstance(payload, Mapping) else None
+    if not isinstance(declaration, Mapping):
+        return None, "invalid_planner_action"
+    value = declaration.get("initial_search")
+    if value is None:
+        return None, ""
+    if not isinstance(value, Mapping):
+        return None, "invalid_initial_search"
+    query = str(value.get("query") or "").strip()
+    if not query:
+        return None, ""
+    granularity = str(value.get("granularity") or "").strip().lower()
+    if granularity not in {"event", "asset"}:
+        return None, "invalid_initial_search_granularity"
+    try:
+        limit = int(value.get("limit") or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    return {
+        "query": query,
+        "granularity": granularity,
+        "limit": min(100, max(1, limit)),
+    }, ""
 
 
 def requirements_of(goal_type: EvidenceType) -> EvidenceRequirement:

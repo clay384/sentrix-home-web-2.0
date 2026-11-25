@@ -10,8 +10,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from sentrix.application.assistant.query_memory_facts import QueryMemoryFacts
+from sentrix.application.assistant.read_memory import ReadMemory
 from sentrix.application.assistant.run_turn import RunTurn
+from sentrix.application.assistant.tool_reads import MemoryReadTools
 from sentrix.application.assistant.tools import AssistantToolbox, ToolLimits
+from sentrix.application.memories.search_events import SearchEventDocuments
+from sentrix.application.retrieval.search_memories import SearchMemories
 from sentrix.application.retrieval.evaluate_conditions import EvaluateConditions
 from sentrix.application.retrieval.retrieve_entity import RetrieveEntity
 from sentrix.application.retrieval.retrieve_evidence import RetrieveEvidence
@@ -147,8 +151,35 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
             max_inspections=REASONING_PROFILE.max_inspections,
             wall_time_s=max(profile.wall_time_s, REASONING_PROFILE.wall_time_s),
         )
+    retrieval = build_retrieve_evidence(container)
+    views = container.read_memory_views
+    search_memories = SearchMemories(
+        retrieval=retrieval,
+        lexical=container.lexical_search,
+        observations=container.observation_repository,
+        events=container.event_repository,
+        event_search=SearchEventDocuments(
+            documents=container.event_documents,
+            embedder=container.text_embedder,
+            index=container.vector_index,
+            vectors=container.text_vector_repository,
+        ),
+        people=container.person_directory,
+        faces=container.face_repository,
+        views=views,
+        versions=container.scope_versions,
+    )
+    reads = MemoryReadTools(
+        search=search_memories,
+        read=ReadMemory(views=views),
+        views=views,
+        assets=container.asset_repository,
+        observations=container.observation_repository,
+        result_sets=container.result_set_repository,
+        photo_inspector=container.photo_inspector,
+    )
     toolbox = AssistantToolbox(
-        retrieval=build_retrieve_evidence(container),
+        retrieval=retrieval,
         assets=container.asset_repository,
         result_sets=container.result_set_repository,
         people=container.person_directory,
@@ -164,6 +195,7 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
         events=container.event_repository,
         asset_places=container.asset_place_repository,
         limits=_tool_limits(container),
+        reads=reads,
     )
     return RunTurn(
         model=model,
@@ -171,7 +203,6 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
         conversations=container.conversation_repository,
         turns=container.turn_repository,
         toolbox=toolbox,
-        known_person_answer=toolbox.known_person_answer,
         observations=container.observation_repository,
         profile=profile,
         use_all_tools=reasoning,

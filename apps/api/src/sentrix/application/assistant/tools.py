@@ -49,7 +49,11 @@ from sentrix.domain.assistant.evidence_ledger import (
 from sentrix.domain.assistant.models import AmbiguousPersonName, Attachment, PersonProfile
 from sentrix.domain.assistant.ports import PersonDirectory, ResultSetRepository
 from sentrix.domain.assistant.result_set import PAGE_SIZE, ResultSet, ResultSetEntry
-from sentrix.domain.assistant.tools import MAX_DELIVERED_PHOTOS, SOURCE_TEXT_PAGE_CHARS
+from sentrix.domain.assistant.tools import (
+    MAX_DELIVERED_OBJECTS,
+    MAX_DELIVERED_PHOTOS,
+    SOURCE_TEXT_PAGE_CHARS,
+)
 from sentrix.domain.identity.ports import FaceRepository, PersonCropRenderer
 from sentrix.domain.media.inspection import CERTAINTY_SUPPORTED
 from sentrix.domain.media.models import Asset, MediaType, Observation
@@ -188,29 +192,8 @@ def _observation_summary(observation: Observation | None, *, limits: ToolLimits 
     return "；".join(parts)[: limit.summary_text_chars]
 
 
-@dataclass(frozen=True, slots=True)
-class ToolOutcome:
-    observation: Mapping[str, Any]
-    model_visible: Mapping[str, Any]
-    # 这次调用确认了「某类证据本轮拿不到」——账本据此封口，门禁不再逼模型重试。
-    blocks: EvidenceType | None = None
-    attachments: tuple[Attachment, ...] = ()
-    failure_reason: str = ""
-
-    @property
-    def ok(self) -> bool:
-        return not self.failure_reason
-
-
-def _failure(reason: str, message: str) -> ToolOutcome:
-    """失败也是一份正常的观察。1.0 用异常表达工具失败，再由
-    ``ToolPolicy.execute`` 的 ``except Exception`` 兜成一条 decision——那样工具内部的
-    真实原因（参数写错 vs 结果集过期）就糊成了一句 ``tool_execution_error``。"""
-    return ToolOutcome(
-        observation={"failure_reason": reason},
-        model_visible={"error": reason, "message": message},
-        failure_reason=reason,
-    )
+# 工具结果封套已拆到 ``tool_outcome``；这里保留名字导入，旧调用方不用改。
+_failure = failure
 
 
 def _text_source_metadata(asset: Asset) -> dict[str, str]:
@@ -253,6 +236,7 @@ class AssistantToolbox:
         events: EventRepository | None = None,
         limits: ToolLimits | None = None,
         spaces: SpaceRepository | None = None,
+        reads: MemoryReadTools | None = None,
     ) -> None:
         self._limits = limits or ToolLimits()
         self._retrieval = retrieval
@@ -276,6 +260,8 @@ class AssistantToolbox:
         # 头肩裁剪件。裁剪走端口而不是在这里 import PIL——domain-purity 把 PIL 点名禁了。
         self._photo_inspector = photo_inspector
         self._crops = person_crops
+        # 统一检索/读取/临时查看的 handler；装配根按新契约注入。
+        self._reads = reads
 
     def execute(
         self,
@@ -288,25 +274,12 @@ class AssistantToolbox:
         graph_enabled: bool = True,
         requirements: Sequence[EvidenceRequirement] = (),
     ) -> ToolOutcome:
-        if name == "search_memories":
-            return self._search(
-                arguments,
-                scope_id=scope_id,
-                now=now,
-                graph_enabled=graph_enabled,
-                question=question,
-                requirements=requirements,
-            )
-        if name == "get_result_page":
-            return self._page(arguments, scope_id=scope_id)
-        if name == "query_photo_people":
-            return self._photo_people(arguments, scope_id=scope_id)
-        if name == "inspect_photo":
-            return self._inspect_photo(arguments, scope_id=scope_id, question=question)
-        if name == "read_photo_text":
-            return self._read_photo_text(arguments, scope_id=scope_id)
-        if name == "read_source_text":
-            return self._read_source_text(arguments, scope_id=scope_id)
+        if name == "search_memories" and self._reads is not None:
+            return self._reads.search(arguments, scope_id=scope_id, now=now)
+        if name == "read_memory" and self._reads is not None:
+            return self._reads.read(arguments, scope_id=scope_id)
+        if name == "inspect_asset" and self._reads is not None:
+            return self._reads.inspect(arguments, scope_id=scope_id)
         if name == "get_person_profile":
             return self._person(
                 arguments,
@@ -931,11 +904,35 @@ class AssistantToolbox:
             # 只在 JSON Schema 的 ``maxItems`` 里声明，那不保证端点会守。
             if not handle or handle in seen:
                 continue
-            if len(attachments) >= MAX_DELIVERED_PHOTOS:
+            if len(attachments) >= MAX_DELIVERED_OBJECTS:
                 break
             seen.add(handle)
-            asset_id = result_set.resolve(handle)
-            if asset_id is None:
+            entry = result_set.resolve_object(handle)
+            if entry is None:
+                rejected.append(handle)
+                continue
+            if entry.is_event:
+                # 事件交付指向已有详情；不伪造 asset_id/文件名。过期引用不静默换来源。
+                if entry.stale or not entry.document_id:
+                    rejected.append(handle)
+                    continue
+                attachments.append(
+                    Attachment(
+                        handle=handle,
+                        object_kind="event",
+                        event_id=entry.object_id,
+                        document_id=entry.document_id,
+                        document_revision=entry.document_revision,
+                        title=(
+                            self._reads.label(entry, scope_id=scope_id)
+                            if self._reads is not None
+                            else ""
+                        ),
+                    )
+                )
+                continue
+            asset_id = entry.asset_id
+            if not asset_id:
                 rejected.append(handle)
                 continue
             asset = self._assets.get(asset_id)

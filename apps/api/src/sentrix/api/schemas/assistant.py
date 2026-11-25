@@ -39,8 +39,12 @@ class MessageSummary(BaseModel):
 
 class AttachmentSummary(BaseModel):
     handle: str
-    asset_id: str
-    file_name: str
+    asset_id: str = ""
+    file_name: str = ""
+    object_kind: str = "asset"
+    event_id: str = ""
+    document_id: str = ""
+    document_revision: int = 0
     media_type: str = ""
     source_type: str = ""
     source_id: str = ""
