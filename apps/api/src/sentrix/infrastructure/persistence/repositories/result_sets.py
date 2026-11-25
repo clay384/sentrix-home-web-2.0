@@ -15,9 +15,36 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import datetime
 
-from sentrix.domain.assistant.result_set import ResultSet
+from sentrix.domain.assistant.result_set import ResultSet, ResultSetEntry
 from sentrix.infrastructure.persistence.database import Database
 from sentrix.runtime.turn import current_turn
+
+
+def _entries(value: object) -> tuple[ResultSetEntry, ...]:
+    rows = json.loads(str(value or "[]"))
+    if not isinstance(rows, list):
+        return ()
+    entries: list[ResultSetEntry] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        entries.append(
+            ResultSetEntry(
+                handle=str(row.get("handle") or ""),
+                asset_id=str(row.get("asset_id") or ""),
+                evidence_class=str(row.get("evidence_class") or ""),
+                graph_provenance=dict(row.get("graph_provenance") or {}),
+                object_kind=str(row.get("object_kind") or "asset"),
+                object_id=str(row.get("object_id") or ""),
+                document_id=str(row.get("document_id") or ""),
+                document_revision=int(row.get("document_revision") or 0),
+                view_version=str(row.get("view_version") or ""),
+                authority_fingerprint=str(row.get("authority_fingerprint") or ""),
+                stale=bool(row.get("stale")),
+                stale_reason=str(row.get("stale_reason") or ""),
+            )
+        )
+    return tuple(entries)
 
 
 def _row_to_result_set(row: sqlite3.Row) -> ResultSet:
@@ -29,6 +56,16 @@ def _row_to_result_set(row: sqlite3.Row) -> ResultSet:
         created_at=datetime.fromisoformat(row["created_at"]),
         evidence_classes=dict(json.loads(row["evidence_classes_json"] or "{}")),
         graph_provenance=dict(json.loads(row["graph_provenance_json"] or "{}")),
+        entries=_entries(row["entries_json"] if "entries_json" in row.keys() else "[]"),
+        query_spec=dict(json.loads(row["query_spec_json"] or "{}"))
+        if "query_spec_json" in row.keys()
+        else {},
+        coverage=dict(json.loads(row["coverage_json"] or "{}"))
+        if "coverage_json" in row.keys()
+        else {},
+        continuation=dict(json.loads(row["continuation_json"] or "{}"))
+        if "continuation_json" in row.keys()
+        else {},
     )
 
 
@@ -38,23 +75,51 @@ class SqliteResultSetRepository:
 
     def add(self, result_set: ResultSet) -> None:
         context = current_turn()
+        entries = [
+            {
+                "handle": entry.handle,
+                "asset_id": entry.asset_id,
+                "evidence_class": entry.evidence_class,
+                "graph_provenance": dict(entry.graph_provenance),
+                "object_kind": entry.object_kind,
+                "object_id": entry.object_id,
+                "document_id": entry.document_id,
+                "document_revision": entry.document_revision,
+                "view_version": entry.view_version,
+                "authority_fingerprint": entry.authority_fingerprint,
+                "stale": entry.stale,
+                "stale_reason": entry.stale_reason,
+            }
+            for entry in result_set.entries
+        ]
+        # asset_ids_json 只作为历史同义投影（资产对象 ID），权威序列是 entries_json。
+        asset_ids = [
+            entry.asset_id
+            for entry in result_set.entries
+            if entry.object_kind == "asset" and entry.asset_id
+        ] or list(result_set.asset_ids)
         with self._database.connect() as connection, connection:
             connection.execute(
                 "INSERT OR REPLACE INTO agent_result_sets"
                 " (id, scope_id, query, asset_ids_json, evidence_classes_json,"
-                " graph_provenance_json, total, created_at, turn_id, attempt_no)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " graph_provenance_json, total, created_at, turn_id, attempt_no,"
+                " entries_json, query_spec_json, coverage_json, continuation_json)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     result_set.id,
                     result_set.scope_id,
                     result_set.query,
-                    json.dumps(list(result_set.asset_ids)),
+                    json.dumps(asset_ids),
                     json.dumps(dict(result_set.evidence_classes)),
                     json.dumps(dict(result_set.graph_provenance)),
-                    len(result_set.asset_ids),
+                    len(result_set.objects()),
                     result_set.created_at.isoformat(),
                     context.turn_id if context is not None else "",
                     context.attempt_no if context is not None else 0,
+                    json.dumps(entries, ensure_ascii=False),
+                    json.dumps(dict(result_set.query_spec), ensure_ascii=False),
+                    json.dumps(dict(result_set.coverage), ensure_ascii=False),
+                    json.dumps(dict(result_set.continuation), ensure_ascii=False),
                 ),
             )
 

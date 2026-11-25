@@ -196,11 +196,20 @@ class ProgressEvent:
 
 @dataclass(frozen=True, slots=True)
 class Attachment:
-    """交付给用户的一份可打开的素材。"""
+    """交付给用户的一份可打开的对象。
+
+    ``object_kind='asset'`` 沿用原图片/视频/文本交付；``object_kind='event'`` 用
+    ``event_id + document_id/revision`` 指向已有事件详情，不伪造 ``asset_id`` 或
+    文件名。旧历史附件 JSON 没有这一格，按资产默认值读取。
+    """
 
     handle: str
-    asset_id: str
-    file_name: str
+    asset_id: str = ""
+    file_name: str = ""
+    object_kind: str = "asset"
+    event_id: str = ""
+    document_id: str = ""
+    document_revision: int = 0
     # 这份素材是照片还是视频（``MediaType`` 的值）。**此前没有这一格**，于是
     # 「我手上这段素材是什么」在交付链路上不可见——2026-10-15 那轮出现过
     # 模型交付了视频的抽帧、同时如实说「没有找到视频」的矛盾（抽帧本身确实是

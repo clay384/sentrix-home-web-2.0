@@ -23,6 +23,7 @@ from sentrix.domain.media.models import (
 from sentrix.domain.media.ports import ObservationSemantics, PeopleSnapshotEntry
 from sentrix.domain.media.source_metadata import SourceMetadata
 from sentrix.infrastructure.persistence.database import Database
+from sentrix.infrastructure.persistence.repositories.scope_versions import touch_content
 
 _ASSET_COLUMNS = (
     "id, scope_id, file_name, media_type, path, mime_type, size_bytes, status,"
@@ -83,6 +84,7 @@ class SqliteAssetRepository:
         """
         with self._database.connect() as connection, connection:
             self._insert(connection, asset)
+            touch_content(connection, asset.scope_id)
 
     def get_or_add_text_source(self, asset: Asset) -> tuple[Asset, bool]:
         with self._database.connect() as connection, connection:
@@ -452,6 +454,7 @@ class SqliteObservationRepository:
                     observation.active_build_id or None,
                 ),
             )
+            touch_content(connection, observation.scope_id)
 
     def get(self, observation_id: str) -> Observation | None:
         with self._database.connect() as connection:
@@ -557,6 +560,11 @@ class SqliteObservationRepository:
                     observation_id,
                 ),
             )
+            scope_row = connection.execute(
+                "SELECT scope_id FROM observations WHERE id = ?", (observation_id,)
+            ).fetchone()
+            if scope_row is not None:
+                touch_content(connection, str(scope_row["scope_id"]))
         enriched = self.get(observation_id)
         if enriched is None:
             raise KeyError(observation_id)

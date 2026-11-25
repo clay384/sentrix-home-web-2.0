@@ -13,6 +13,12 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import cast
 
+from sentrix.domain.identity.identity_policy import (
+    is_pending,
+    occurrence_label,
+    participant_name,
+    release_name,
+)
 from sentrix.domain.identity.models import PersonOccurrenceRecord
 from sentrix.domain.identity.ports import FaceRepository
 from sentrix.domain.media.ports import (
@@ -40,7 +46,6 @@ from sentrix.domain.places.ports import AssetPlaceRepository
 
 _PLACEHOLDERS = {"", "待总结事件", "待判断", "其他或不确定", "未知", "未知地点"}
 _PRECISION_RANK = {"unknown": 0, "year": 1, "year_month": 2, "date": 3, "datetime": 4}
-_VERIFIED_STATES = {"user_verified", "auto_trusted"}
 _SCHEMA_VERSION = "event-doc-v1"
 
 
@@ -58,22 +63,22 @@ def _norm(value: object) -> str:
 
 
 def _verified(record: PersonOccurrenceRecord) -> str:
-    if record.identity_state not in _VERIFIED_STATES or not record.person_id:
+    if not record.person_id:
         return ""
-    label = record.display_label
-    return "" if label.startswith(("人物…", "本图…")) else label
+    return release_name(record.identity_state, record.display_label)
 
 
 def _member_person(record: PersonOccurrenceRecord) -> EventPersonRef:
+    name = _verified(record)
     return EventPersonRef(
         person_id=record.person_id or "",
-        display_label=record.display_label,
-        verified_name=_verified(record),
+        display_label=name or occurrence_label(record),
+        verified_name=name,
         identity_states=(record.identity_state,),
         descriptions=(record.description,) if record.description else (),
         face_instance_ids=(record.face_instance_id,),
         occurrence_count=1,
-        pending=record.identity_state not in _VERIFIED_STATES,
+        pending=is_pending(record.identity_state),
     )
 
 
@@ -114,9 +119,11 @@ def _aggregate_people(
     for participant in participants:
         key = participant.person_id
         confirmed = participant.person_status == "confirmed"
-        name = participant.person_name if confirmed and participant.person_name else ""
+        name = participant_name(participant.person_status, participant.person_name or "")
         label = name or f"人物…{participant.person_id[-6:]}"
         if key not in grouped:
+            # participant 是用户维护的确认关系；这里没有同人 face 出现，
+            # 可以如实说“该人物参与”，但来源是 participant，不是出现身份。
             grouped[key] = {
                 "person_id": key,
                 "display_label": label,
@@ -127,7 +134,9 @@ def _aggregate_people(
                 "occurrence_count": 0,
                 "pending": not confirmed,
             }
-        elif name:
+        elif name and not cast(tuple[str, ...], grouped[key]["face_instance_ids"]):
+            # 关键修正：事件里有同人 face 时，confirmed participant 不能把
+            # candidate/local_only 的出现提升成姓名。姓名只由出现状态决定。
             grouped[key]["verified_name"] = name
             grouped[key]["display_label"] = name
             grouped[key]["pending"] = False

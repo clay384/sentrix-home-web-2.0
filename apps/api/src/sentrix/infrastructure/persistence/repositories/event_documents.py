@@ -24,6 +24,7 @@ from sentrix.domain.memories.events import (
 )
 from sentrix.domain.retrieval.lexical import fts_content, normalize_text, query_tokens
 from sentrix.infrastructure.persistence.database import Database
+from sentrix.infrastructure.persistence.repositories.scope_versions import touch_content
 
 _COLUMNS = (
     "id, scope_id, event_id, revision, status, doc_version, title, short_summary, summary,"
@@ -425,6 +426,7 @@ class SqliteEventDocumentRepository:
                 ),
             )
             _refresh_search_terms(connection, document, document_id, now)
+            touch_content(connection, document.scope_id)
         created = self.active_for_event(document.event_id)
         assert created is not None
         return created

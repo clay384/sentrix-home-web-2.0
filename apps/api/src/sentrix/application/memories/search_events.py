@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from sentrix.domain.memories.events import EventDocument, EventDocumentMember
@@ -24,6 +24,8 @@ from sentrix.domain.retrieval.ports import (
 log = logging.getLogger("sentrix.memories.search_events")
 
 EVENT_SOURCE = "event_document"
+#: 本轮图片事件检索协议。只融合名次，不把不同尺度的原始分相加。
+RRF_K = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,9 +53,26 @@ class SearchEventDocuments:
         self._embedder = embedder
         self._index = index
         self._vectors = vectors
+        # 最近一次执行的向量通道健康度；调用方据此写 coverage，不能默认 ok。
+        self.last_vector_status = "not_configured"
+        self.last_vector_reason = ""
 
-    def execute(self, *, query: str, scope_id: str, limit: int = 20) -> tuple[EventSearchResult, ...]:
+    def execute(
+        self,
+        *,
+        query: str,
+        scope_id: str,
+        limit: int = 20,
+        member_detail_ranks: Mapping[str, int] | None = None,
+    ) -> tuple[EventSearchResult, ...]:
+        """三路排名融合：event_fts / event_vector / member_detail。
+
+        RRF 只消费名次，不把 FTS 分与余弦分直接相加。``member_detail_ranks`` 表达
+        “资产细节命中后归入事件”的最佳名次；同一事件每通道最多一条排名。
+        """
         text = query.strip()
+        self.last_vector_status = "not_configured" if self._embedder is None else "ok"
+        self.last_vector_reason = "" if self._embedder is not None else "embedder_not_configured"
         if not text:
             return ()
         lex = {
@@ -65,7 +84,10 @@ class SearchEventDocuments:
         vector_scores: dict[str, float] = {}
         if self._embedder is not None:
             vector = self._embedder.embed_query(text)
-            if vector and len(vector) == self._embedder.dimension:
+            if not vector or len(vector) != self._embedder.dimension:
+                self.last_vector_status = "degraded"
+                self.last_vector_reason = "embedding_dimension_mismatch"
+            else:
                 hits = self._vector_hits(tuple(float(value) for value in vector), scope_id, limit)
                 for hit in hits:
                     if hit.source_type != EVENT_SOURCE:
@@ -73,7 +95,20 @@ class SearchEventDocuments:
                     vector_scores[hit.source_id] = max(
                         vector_scores.get(hit.source_id, 0.0), float(hit.score)
                     )
-        event_ids = list(dict.fromkeys([*lex, *vector_scores]))
+        detail_ranks = dict(member_detail_ranks or {})
+        lex_ranks = {
+            event_id: rank
+            for rank, event_id in enumerate(
+                sorted(lex, key=lambda key: (-lex[key].score, key)), start=1
+            )
+        }
+        vector_ranks = {
+            event_id: rank
+            for rank, event_id in enumerate(
+                sorted(vector_scores, key=lambda key: (-vector_scores[key], key)), start=1
+            )
+        }
+        event_ids = list(dict.fromkeys([*lex, *vector_scores, *detail_ranks]))
         documents = self._documents.active_for_events(event_ids)
         results: list[EventSearchResult] = []
         for event_id in event_ids:
@@ -85,17 +120,13 @@ class SearchEventDocuments:
                     continue
                 event_id = document.event_id
             lexical = lex.get(event_id)
-            channels = tuple(
-                name
-                for name, present in (
-                    ("event_fts", lexical is not None),
-                    ("event_vector", event_id in vector_scores),
-                )
-                if present
-            )
-            score = float(lexical.score if lexical is not None else 0.0) + float(
-                vector_scores.get(event_id, 0.0)
-            )
+            ranks = {
+                "event_fts": lex_ranks.get(event_id, 0),
+                "event_vector": vector_ranks.get(event_id, 0),
+                "member_detail": detail_ranks.get(event_id, 0),
+            }
+            channels = tuple(name for name, rank in ranks.items() if rank > 0)
+            score = sum(1.0 / (RRF_K + rank) for rank in ranks.values() if rank > 0)
             matched_obs = tuple(lexical.content_observation_ids) if lexical is not None else ()
             results.append(
                 EventSearchResult(
@@ -124,6 +155,8 @@ class SearchEventDocuments:
                 )
             except VectorIndexUnavailable as error:
                 log.warning("事件向量索引不可用，退回权威存储: %s", error)
+                self.last_vector_status = "degraded"
+                self.last_vector_reason = f"vector_index_unavailable:{error}"
         if self._vectors is None:
             return ()
         return self._vectors.search_exact(

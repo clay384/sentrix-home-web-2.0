@@ -1,17 +1,15 @@
-"""结果集：一次检索的有序候选，以及它在对话里的分页视图。
+"""结果集：一次检索的有序对象，以及它在对话里的分页视图。
 
-对应 1.0 ``agent_runtime/result_set.py``。三条不变量原样保留，它们在 1.0 里被证明是
-对的：
+1.0 的三条不变量仍然成立，但对象不再只有照片：
 
-1. **每页 ``PAGE_SIZE`` 张（生产固定 6）、1-based、无游标、``page_size`` 硬顶 ``PAGE_SIZE``**；
-2. **``handle`` 是全局序号**（第 2 页从 ``photo_13`` 开始），跨页稳定——模型只需要记住
-   ``photo_N``，分页不会让同一个 handle 指向不同的图；
-3. **``asset_id`` 只存在于结果集里**，不进模型上下文。模型看到的是 handle，真正可交付
-   的资产由运行时解引用。1.0 为此在 ``runtime.py:177-179`` 专门把 ``asset_id`` 从模型
-   可见的观察里剥掉。
+1. 每页有固定宽度（本版 20 个对象），显式续页；没有游标。
+2. ``handle`` 在**本结果集内**稳定：资产是 ``photo_N``，事件是 ``event_N``。
+   跨结果集同号句柄不是同一个对象，解析必须带结果集授权。
+3. 真实对象 ID 只在应用层解引用，模型看到的是 handle；「只能交付真的看过的对象」
+   仍然是结构性事实，而不是靠提示词约束。
 
-``handle`` → ``asset_id`` 的映射保留在结果集这一侧，于是「模型只能交付它真的看过的图」
-是一个结构性事实，而不是靠提示词约束。
+类型化条目让事件与资产共存：事件条目不伪造 ``asset_id``，资产条目也不冒充事件。
+旧结果集只有 ``asset_ids_json``，读取时投影为资产条目，不重写历史行。
 """
 
 from __future__ import annotations
@@ -20,21 +18,37 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 
-#: 生产固定 6 张：检索上限（``DEFAULT_SEARCH_LIMIT``）也是 6，一次给全，
-#: ``has_more`` 恒为假，翻页工具不会出现。分页代码保留给未来提高检索上限的场景。
-PAGE_SIZE = 6
+#: 一页对象数。旧版固定 6 张并假设「检索上限也是 6」；这会静默截断大集合。
+PAGE_SIZE = 20
 
 
 @dataclass(frozen=True, slots=True)
 class ResultSetEntry:
     handle: str
-    asset_id: str
-    # 融合层给这条候选的证据分级（``anchor`` / ``semantic`` / ``expander``）。
-    # 空串的意思是「这个结果集没有带分级」——老结果集与测试直接造的结果集就是这种，
-    # 它与 ``semantic`` 不是一回事：前者是「不知道」，后者是「判过、是相似度命中」。
+    #: 资产对象保留原字段，兼容旧消费者；事件对象为空串。
+    asset_id: str = ""
+    #: 融合层给这条候选的证据分级（``anchor`` / ``semantic`` / ``expander``）。
     evidence_class: str = ""
-    # 图候选的最短路径摘要。原始节点 ID 不进入模型，只在应用层保留用于诊断。
     graph_provenance: Mapping[str, object] = field(default_factory=dict)
+    #: ADR-001 类型化对象引用。``object_kind`` 为 asset/event。
+    object_kind: str = "asset"
+    object_id: str = ""
+    document_id: str = ""
+    document_revision: int = 0
+    view_version: str = ""
+    authority_fingerprint: str = ""
+    stale: bool = False
+    stale_reason: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.object_id:
+            object.__setattr__(self, "object_id", self.asset_id)
+        if self.object_kind == "asset" and not self.asset_id:
+            object.__setattr__(self, "asset_id", self.object_id)
+
+    @property
+    def is_event(self) -> bool:
+        return self.object_kind == "event"
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,68 +68,62 @@ class ResultSet:
     query: str
     asset_ids: tuple[str, ...]
     created_at: datetime
-    # ``asset_id`` -> 证据分级。**与 ``asset_ids`` 平行，但用映射而不是平行数组**：
-    # 平行数组在增删候选时会错位，而这里的键（``asset_id``）在结果集里本来就唯一。
-    #
-    # 存在结果集这一侧而不是翻页时重算：结果集是**一次检索的冻结快照**，而
-    # ``get_result_page`` 读的是库里那一份——重算会得到与首次预览不同的分级，
-    # 同一张图在第一页是 ``exact``、翻回来变成 ``strong``。
     evidence_classes: Mapping[str, str] = field(default_factory=dict)
     graph_provenance: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    #: 类型化对象序列。为空时由 ``asset_ids`` 投影成资产条目（旧结果集）。
+    entries: tuple[ResultSetEntry, ...] = ()
+    query_spec: Mapping[str, object] = field(default_factory=dict)
+    coverage: Mapping[str, object] = field(default_factory=dict)
+    continuation: Mapping[str, object] = field(default_factory=dict)
 
-    def page(self, page_no: int, page_size: int = PAGE_SIZE) -> ResultSetPage:
-        """第 ``page_no`` 页（1-based）。页码越界返回空页，不抛异常。
-
-        1.0 也是这个行为（``tools.py:2073``）：越界不是错误，是「没有更多了」。抛异常
-        只会让模型把一次正常的翻到底当成系统故障。
-
-        游标分页：第 ``n`` 页从 ``(n-1)*size`` 开始，越界页为空。候选不超过一页时
-        第 2 页为空——工具层会直接拒绝这种请求（``single_page_only``）。
-        """
-        size = min(PAGE_SIZE, max(1, page_size))
-        page_no = max(1, page_no)
-        total = len(self.asset_ids)
-        start = max(0, (page_no - 1) * size)
-        end = min(total, start + size)
-        entries = tuple(
+    def objects(self) -> tuple[ResultSetEntry, ...]:
+        if self.entries:
+            return self.entries
+        return tuple(
             ResultSetEntry(
-                handle=f"photo_{start + index + 1}",
+                handle=f"photo_{index + 1}",
                 asset_id=asset_id,
                 evidence_class=self.evidence_classes.get(asset_id, ""),
                 graph_provenance=self.graph_provenance.get(asset_id, {}),
             )
-            for index, asset_id in enumerate(self.asset_ids[start:end])
+            for index, asset_id in enumerate(self.asset_ids)
         )
+
+    def page(self, page_no: int, page_size: int = PAGE_SIZE) -> ResultSetPage:
+        """第 ``page_no`` 页（1-based）。越界返回空页，不抛异常。"""
+        size = min(PAGE_SIZE, max(1, page_size))
+        page_no = max(1, page_no)
+        objects = self.objects()
+        total = len(objects)
+        start = max(0, (page_no - 1) * size)
+        end = min(total, start + size)
         return ResultSetPage(
             page=page_no,
             page_size=size,
             total=total,
             has_more=end < total,
             remaining=max(0, total - end),
-            entries=entries,
+            entries=objects[start:end],
         )
 
     def first_page(self) -> ResultSetPage:
         return self.page(1)
 
-    def resolve(self, handle: str) -> str | None:
-        """``photo_N`` → ``asset_id``；不在本结果集里返回 ``None``。
-
-        1.0 的授权端点正是靠这一步把「模型给的 handle」与「真实资产」隔开
-        （``app.py:2484``，handle 必须属于该结果集且 scope 匹配）。
-        """
-        if not handle.startswith("photo_"):
-            return None
-        suffix = handle[len("photo_") :]
-        if not suffix.isdigit():
-            return None
-        index = int(suffix) - 1
-        if 0 <= index < len(self.asset_ids):
-            return self.asset_ids[index]
+    def resolve_object(self, handle: str) -> ResultSetEntry | None:
+        for entry in self.objects():
+            if entry.handle == handle:
+                return entry
         return None
 
+    def resolve(self, handle: str) -> str | None:
+        """``photo_N`` → ``asset_id``；事件句柄或不在本结果集里返回 ``None``。"""
+        entry = self.resolve_object(handle)
+        if entry is None or entry.is_event:
+            return None
+        return entry.asset_id
+
     def handle_for(self, asset_id: str) -> str | None:
-        for index, candidate in enumerate(self.asset_ids):
-            if candidate == asset_id:
-                return f"photo_{index + 1}"
+        for entry in self.objects():
+            if entry.object_kind == "asset" and entry.asset_id == asset_id:
+                return entry.handle
         return None

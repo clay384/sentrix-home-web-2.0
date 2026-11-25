@@ -10,6 +10,8 @@ receive ports; only this module knows which concrete class implements them.
 
 from __future__ import annotations
 
+from functools import cached_property
+
 import logging
 import os
 import sqlite3
@@ -816,6 +818,29 @@ class Container:
             import_jobs=SqliteImportJobRepository(database),
             memory_rotation=SqliteRotationRepository(database),
             turn_event_broker=InProcessTurnEventBroker(),
+        )
+
+    @cached_property
+    def scope_versions(self):
+        """scope 内容/索引 epoch。写入口通过它递增，缓存/读取一致性也只看它。"""
+        from sentrix.infrastructure.persistence.repositories.scope_versions import SqliteScopeVersions
+
+        return SqliteScopeVersions(self.database)
+
+    @cached_property
+    def read_memory_views(self):
+        """ADR-001 共享读取视图：timeline / search / Agent read_memory 同一份投影。"""
+        from sentrix.application.memories.read_memory_view import ReadMemoryViews
+
+        return ReadMemoryViews(
+            assets=self.asset_repository,
+            observations=self.observation_repository,
+            events=self.event_repository,
+            documents=self.event_documents,
+            participants=self.event_participant_repository,
+            faces=self.face_repository,
+            places=self.asset_place_repository,
+            versions=self.scope_versions,
         )
 
     def dependencies_ready(self) -> tuple[bool, str]:
