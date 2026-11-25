@@ -273,6 +273,26 @@ def _count(connection: sqlite3.Connection, sql: str, params: tuple[Any, ...] = (
         return -1
 
 
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def _table_hash(connection: sqlite3.Connection, sql: str, params: tuple[Any, ...]) -> dict[str, Any]:
+    digest = hashlib.sha256()
+    rows = 0
+    try:
+        for row in connection.execute(sql, params):
+            rows += 1
+            digest.update("|".join(str(value or "") for value in tuple(row)).encode())
+            digest.update(b"\n")
+    except sqlite3.Error as error:
+        return {"error": str(error), "rows": -1}
+    return {"rows": rows, "sha256": digest.hexdigest()}
+
+
 def _freeze_scope(db_path: Path, scope_id: str) -> dict[str, Any]:
     uri = f"file:{db_path}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=30)
@@ -346,12 +366,54 @@ def _freeze_scope(db_path: Path, scope_id: str) -> dict[str, Any]:
                 content_hash.update(b"\n")
         except sqlite3.Error:
             content_hash.update(b"unavailable")
+        semantic = {
+            "assets": _table_hash(
+                connection,
+                "select id, content_sha256, status, media_type, captured_at from assets"
+                " where scope_id=? order by id",
+                (scope_id,),
+            ),
+            "events": _table_hash(
+                connection,
+                "select id, title, event_type, time_start, time_end, place, status from events"
+                " where scope_id=? order by id",
+                (scope_id,),
+            ),
+            "event_documents": _table_hash(
+                connection,
+                "select id, event_id, revision, status, input_hash, summary from event_documents"
+                " where scope_id=? order by id",
+                (scope_id,),
+            ),
+            "face_instances": _table_hash(
+                connection,
+                "select fi.id, fi.cluster_id, fi.identity_state from face_instances fi"
+                " join assets a on a.id=fi.asset_id where a.scope_id=? order by fi.id",
+                (scope_id,),
+            ),
+            "asset_places": _table_hash(
+                connection,
+                "select asset_id, admin_province, admin_city, admin_district,"
+                " nearest_township, nearest_locality, precision, source from asset_places"
+                " where scope_id=? order by asset_id",
+                (scope_id,),
+            )
+            if _table_columns(connection, "asset_places")
+            else {"rows": -1, "sha256": "unavailable"},
+            "memory_vectors": _table_hash(
+                connection,
+                "select scope_id, space, source_type, source_id, model_name, vector_json"
+                " from memory_vectors where scope_id=? order by source_type, source_id",
+                (scope_id,),
+            ),
+        }
         return {
             "scope_id": scope_id,
             "db_path": str(db_path),
             "counts": counts,
             "identity_states": identity_states,
             "content_fingerprint": content_hash.hexdigest(),
+            "semantic_fingerprints": semantic,
             "observation_columns": sorted(columns),
         }
     finally:
