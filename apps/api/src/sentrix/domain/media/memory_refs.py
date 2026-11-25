@@ -75,10 +75,13 @@ class MemoryObjectRef:
     def __post_init__(self) -> None:
         if not self.scope_id or not self.object_id:
             raise ValueError("记忆引用必须带 scope 与对象 id")
-        if self.object_kind is ObjectKind.EVENT and not self.document_id:
-            # 允许构造“事件存在但文档未就绪”的引用；此时 stale_reason 必须说明。
-            if not self.stale_reason:
-                raise ValueError("无文档的事件引用必须说明未就绪原因")
+        # 允许构造“事件存在但文档未就绪”的引用；此时 stale_reason 必须说明。
+        if (
+            self.object_kind is ObjectKind.EVENT
+            and not self.document_id
+            and not self.stale_reason
+        ):
+            raise ValueError("无文档的事件引用必须说明未就绪原因")
 
     @property
     def is_event(self) -> bool:

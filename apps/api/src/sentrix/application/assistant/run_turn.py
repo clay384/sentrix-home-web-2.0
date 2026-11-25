@@ -56,7 +56,6 @@ from sentrix.application.assistant.tools import (
 from sentrix.domain.assistant import emergency
 from sentrix.domain.assistant.evidence_binding import (
     BindingVerdict,
-    Fact,
     RequirementBinding,
     bind_requirements,
     binding_payload,
@@ -64,11 +63,9 @@ from sentrix.domain.assistant.evidence_binding import (
 )
 from sentrix.domain.assistant.evidence_ledger import (
     EvidenceLedger,
-    EvidenceRequirement,
     EvidenceType,
-    RequirementValueType,
 )
-from sentrix.domain.assistant.final_guard import FinalGuard, GuardFacts, answered_with_gap
+from sentrix.domain.assistant.final_guard import FinalGuard
 from sentrix.domain.assistant.intent import json_output_fact
 from sentrix.domain.assistant.models import (
     Attachment,
@@ -105,7 +102,7 @@ from sentrix.domain.assistant.request_context import (
     reset_output_budget_override,
     set_output_budget_override,
 )
-from sentrix.domain.assistant.task_state import ACTING, FINALIZING, TaskState, ToolCallRecord
+from sentrix.domain.assistant.task_state import ACTING, TaskState, ToolCallRecord
 from sentrix.domain.assistant.tool_policy import MAX_CONSECUTIVE_FAILURES, ToolAction, ToolPolicy
 from sentrix.domain.assistant.tools import (
     FINAL_ANSWER_TOOL,
@@ -133,8 +130,8 @@ SYSTEM_PROMPT = """你是这个家庭相册的图片记忆助手。用日常说�
 
 【检索与读取】
 - 需要照片或记忆时必须先检索，不要凭印象回答。只使用工具返回的事实，不编造数字、日期、人名或地点。
-- 检索结果已带完整字段，可以直接引用；不要为了“取证”重复调用工具。需要更多成员或关联对象时用 read_memory 续读。
-- 事件正文只在其发布快照仍与当前成员一致时才作为当前内容；工具返回 stale_reason 时，以实时成员/字段为准，并说明该事件摘要未更新。
+- 检索结果已带完整字段，可直接引用；需要更多成员或关联对象时用 read_memory 续读，不必为“取证”重复调用。
+- 事件正文只在发布快照与当前成员一致时作为当前内容；stale_reason 时以实时字段为准并说明摘要未更新。
 - 一轮可以补查、改词、换粒度；但不要用同一条件反复检索。
 
 【人物、时间与地点】

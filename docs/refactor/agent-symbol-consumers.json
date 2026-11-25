@@ -1,0 +1,99 @@
+{
+  "generated_at": "2026-11-25",
+  "baseline": "cad4637aa4c2364ee927cd71fac89642c430a65a",
+  "policy": "同一提交内先迁移消费者再删除；未闭合不删除，不以 wrapper 掩盖遗漏。",
+  "rows": [
+    {
+      "symbol": "application/assistant/judge.py::FaithfulnessJudge",
+      "consumers": [
+        "application/assistant/run_turn.py",
+        "apps/api/tests/unit/test_assistant_judge.py",
+        "apps/api/tests/integration/test_run_turn.py"
+      ],
+      "replacement": "删除运行时评审；final 只保留本地一次软提醒（run_turn._finalize_answer）",
+      "status": "closed"
+    },
+    {
+      "symbol": "application/assistant/claim_verifier.py::ClaimVerifier",
+      "consumers": [
+        "application/assistant/run_turn.py",
+        "apps/api/tests/unit/test_claim_verifier.py",
+        "apps/api/tests/integration/test_run_turn.py"
+      ],
+      "replacement": "删除；局部事实状态由共享 read view 与工具返回字段承载",
+      "status": "closed"
+    },
+    {
+      "symbol": "domain/assistant/jit.py::select_turn_tools/select_tools",
+      "consumers": [
+        "application/assistant/run_turn.py",
+        "apps/api/tests/unit/test_assistant_jit.py"
+      ],
+      "replacement": "唯一工具表 tuple(TOOL_SPECS)；核心 search/read/final 始终可用",
+      "status": "closed"
+    },
+    {
+      "symbol": "domain/assistant/tools.py::SYSTEM_PROMPT/MIXED_SOURCE_SYSTEM_PROMPT 双版本",
+      "consumers": ["application/assistant/run_turn.py", "application/assistant/goal_planner.py"],
+      "replacement": "单一 SYSTEM_PROMPT；能力声明由后端/工具 schema 提供",
+      "status": "closed"
+    },
+    {
+      "symbol": "application/assistant/tools.py::known_person_answer",
+      "consumers": [
+        "bootstrap/assistant_wiring.py",
+        "application/assistant/run_turn.py",
+        "apps/api/tests/contract/test_identity_routes.py"
+      ],
+      "replacement": "同一 Planner/工具/人物投影链；旧捷径与依赖它的用例删除",
+      "status": "closed"
+    },
+    {
+      "symbol": "query_photo_people / inspect_photo / read_photo_text / get_result_page",
+      "consumers": [
+        "domain/assistant/tools.py",
+        "application/assistant/tools.py",
+        "apps/api/tests/integration/test_query_photo_people.py",
+        "apps/api/tests/integration/test_inspect_photo.py",
+        "apps/api/tests/integration/test_read_photo_text.py"
+      ],
+      "replacement": "read_memory（双向读取/出现）与 inspect_asset（显式临时查看）；对应旧用例删除",
+      "status": "closed"
+    },
+    {
+      "symbol": "read_source_text",
+      "consumers": [
+        "application/assistant/tools.py",
+        "apps/api/tests/contract/test_document_sources.py"
+      ],
+      "replacement": "不再进入模型工具表；保留内部历史读取适配，未来文本模态并入 read_memory",
+      "status": "closed_with_read_adapter"
+    },
+    {
+      "symbol": "result_set.PAGE_SIZE=6、photo_N 拼页",
+      "consumers": [
+        "domain/assistant/result_set.py",
+        "application/assistant/tools.py",
+        "api/routes/assistant.py",
+        "apps/web/src/features/assistant/ResultSetWall.tsx"
+      ],
+      "replacement": "PAGE_SIZE=20、类型化 entries、event_N/photo_N 稳定句柄与真实 continuation",
+      "status": "closed"
+    },
+    {
+      "symbol": "VisualEvidenceUtility 在普通 search 中的隐式看图",
+      "consumers": ["bootstrap/assistant_wiring.py", "application/retrieval/retrieve_evidence.py"],
+      "replacement": "装配时传 utility=None；显式 inspect_asset 承担视觉查看",
+      "status": "closed"
+    },
+    {
+      "symbol": "_aggregate_people 用 confirmed participant 覆盖 candidate 姓名",
+      "consumers": [
+        "application/memories/publish_event_document.py",
+        "application/memories/read_memory_view.py"
+      ],
+      "replacement": "identity_policy 共用判定；读取时按当前 face_instance 重新验证",
+      "status": "closed"
+    }
+  ]
+}

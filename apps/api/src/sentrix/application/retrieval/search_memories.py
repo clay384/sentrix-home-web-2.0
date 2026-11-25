@@ -10,17 +10,16 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 
 from sentrix.application.memories.read_memory_view import ReadMemoryViews
 from sentrix.application.memories.search_events import SearchEventDocuments
 from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, RetrieveEvidence
-from sentrix.domain.assistant.models import AmbiguousPersonName, PersonProfile
+from sentrix.domain.assistant.models import AmbiguousPersonName
 from sentrix.domain.assistant.ports import PersonDirectory
-from sentrix.domain.media.capture_time import within_time_bounds
-from sentrix.domain.media.memory_refs import MemoryObjectRef
 from sentrix.domain.identity.ports import FaceRepository
+from sentrix.domain.media.capture_time import within_time_bounds
 from sentrix.domain.media.models import MediaType
 from sentrix.domain.media.ports import ObservationRepository
 from sentrix.domain.memories.ports import EventRepository

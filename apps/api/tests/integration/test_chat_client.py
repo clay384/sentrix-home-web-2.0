@@ -329,19 +329,16 @@ def test_the_tools_field_carries_standard_json_schema(server: str):
     # 故意的重复：那条钉**注册表**，这条钉**真的上了线的那份**（发出去的就是它们）。
     assert [tool["name"] for tool in wire_tools] == [
         "search_memories",
-        "query_memory_facts",
-        "query_photo_people",
-        "inspect_photo",
-        "read_photo_text",
-        "read_source_text",
-        "get_result_page",
+        "read_memory",
         "get_person_profile",
+        "query_memory_facts",
+        "inspect_asset",
         "final_answer",
     ]
     assert wire_tools[0]["parameters"]["type"] == "object"
-    text_reader = next(tool for tool in wire_tools if tool["name"] == "read_source_text")
-    assert text_reader["parameters"]["required"] == ["asset_handle"]
-    assert text_reader["parameters"]["properties"]["offset"]["type"] == "integer"
+    reader = next(tool for tool in wire_tools if tool["name"] == "read_memory")
+    assert reader["parameters"]["required"] == ["object_kind"]
+    assert reader["parameters"]["properties"]["object_kind"]["enum"] == ["asset", "event"]
 
 
 def test_qwen_final_only_turn_enforces_the_only_advertised_function(server: str):

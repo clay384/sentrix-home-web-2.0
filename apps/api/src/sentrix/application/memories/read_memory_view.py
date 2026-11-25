@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 
 from sentrix.domain.identity.identity_policy import occurrence_label, release_name
@@ -33,10 +33,9 @@ from sentrix.domain.media.memory_refs import (
 from sentrix.domain.media.models import Asset, Observation
 from sentrix.domain.media.ports import AssetRepository, ObservationRepository
 from sentrix.domain.memories.events import (
-    EventCoverage,
     EventContentItem,
+    EventCoverage,
     EventDocument,
-    EventDocumentMember,
     EventParticipantRecord,
     EventPlaceProjection,
     EventRecord,
@@ -157,7 +156,9 @@ def _document_members_match(
     return True
 
 
-def _content_refs(items: Sequence[EventContentItem], observations: Mapping[str, Observation]) -> tuple[str, ...]:
+def _content_refs(
+    items: Sequence[EventContentItem], observations: Mapping[str, Observation]
+) -> tuple[str, ...]:
     refs: list[str] = []
     for item in items:
         observer = observations.get(item.observation_id)
@@ -289,10 +290,20 @@ class ReadMemoryViews:
         )
         authority = fingerprint(
             {
-                "event": (event.id, event.title, event.event_type, event.time_start, event.time_end, event.place),
+                "event": (
+                    event.id,
+                    event.title,
+                    event.event_type,
+                    event.time_start,
+                    event.time_end,
+                    event.place,
+                ),
                 "members": sorted(_member_current(observation) for observation in observations.values()),
                 "document": (ref.document_id, ref.document_revision),
-                "participants": [(item.person_id, item.person_status, item.person_name) for item in participants],
+                "participants": [
+                    (item.person_id, item.person_status, item.person_name)
+                    for item in participants
+                ],
                 "stale": reasons,
             }
         )
@@ -535,7 +546,10 @@ class ReadMemoryViews:
         authority = fingerprint(
             {
                 "asset": (asset.id, asset.content_sha256, asset.captured_at, asset.status, asset.media_type),
-                "observations": [(item.id, item.revision, item.active_build_id, item.updated_at) for item in observations],
+                "observations": [
+                    (item.id, item.revision, item.active_build_id, item.updated_at)
+                    for item in observations
+                ],
                 "place": (
                     place.admin.province,
                     place.admin.city,
@@ -545,7 +559,10 @@ class ReadMemoryViews:
                 )
                 if place is not None
                 else (),
-                "occurrences": [(item.face_instance_id, item.identity_state, item.person_id) for item in occurrences],
+                "occurrences": [
+                    (item.face_instance_id, item.identity_state, item.person_id)
+                    for item in occurrences
+                ],
                 "events": [(item.object_id, item.document_id, item.document_revision) for item in event_refs],
             }
         )

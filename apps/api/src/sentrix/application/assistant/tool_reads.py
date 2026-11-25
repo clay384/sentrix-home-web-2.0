@@ -13,14 +13,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime
 
 from sentrix.application.assistant.read_memory import ReadMemory, ReadMemoryRequest
 from sentrix.application.assistant.tool_outcome import ToolOutcome, failure
 from sentrix.application.memories.read_memory_view import ReadMemoryViews
 from sentrix.application.retrieval.search_memories import SearchMemories
-from sentrix.domain.assistant.models import Attachment
 from sentrix.domain.assistant.ports import ResultSetRepository
 from sentrix.domain.assistant.result_set import ResultSet, ResultSetEntry
 from sentrix.domain.media.memory_refs import MemoryObjectRef, ObjectKind, fingerprint
@@ -120,7 +119,7 @@ class MemoryReadTools:
                             hit.content.get("short_summary") or ""
                         ),
                     }
-                    for entry, hit in zip(result_set.entries, result.hits)
+                    for entry, hit in zip(result_set.entries, result.hits, strict=False)
                 ],
                 "channels": [self._channel_payload(item) for item in result.channels],
                 "unsupported": list(result.unsupported),
@@ -200,7 +199,7 @@ class MemoryReadTools:
 
     def _visible(self, result: SearchResult, result_set: ResultSet) -> Mapping[str, object]:
         objects = []
-        for entry, hit in zip(result_set.entries, result.hits):
+        for entry, hit in zip(result_set.entries, result.hits, strict=False):
             objects.append(
                 {
                     "handle": entry.handle,

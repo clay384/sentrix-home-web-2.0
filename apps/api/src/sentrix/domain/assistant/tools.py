@@ -138,7 +138,12 @@ SEARCH_MEMORIES = ToolSpec(
                 "enum": ["same_asset", "event_members", "same_segment"],
                 "description": "条件满足范围；same_segment 本轮明确不支持。",
             },
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "本页对象数，默认 20。"},
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "本页对象数，默认 20。",
+            },
             "continuation": {"type": "string", "description": "上一页返回的续页令牌；首查留空。"},
         },
         [],
@@ -222,7 +227,13 @@ QUERY_MEMORY_FACTS = ToolSpec(
             },
             "subject": {
                 "type": "string",
-                "enum": ["asset", "event_record", "person_appearance", "person_confirmed_asset", "processing"],
+                "enum": [
+                    "asset",
+                    "event_record",
+                    "person_appearance",
+                    "person_confirmed_asset",
+                    "processing",
+                ],
                 "description": "统计单位；人物出现与获准姓名关联资产分开。",
             },
             "group_by": {

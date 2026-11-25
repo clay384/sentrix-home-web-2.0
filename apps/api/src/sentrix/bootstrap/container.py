@@ -10,14 +10,13 @@ receive ports; only this module knows which concrete class implements them.
 
 from __future__ import annotations
 
-from functools import cached_property
-
 import logging
 import os
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 

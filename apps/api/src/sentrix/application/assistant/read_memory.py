@@ -185,7 +185,9 @@ class ReadMemory:
                         "ref": ref.as_dict(),
                         "title": event_view.title if event_view is not None else "",
                         "summary": event_view.short_summary if event_view is not None else "",
-                        "stale_reason": event_view.stale_reason if event_view is not None else ref.stale_reason,
+                        "stale_reason": (
+                            event_view.stale_reason if event_view is not None else ref.stale_reason
+                        ),
                     }
                 )
             return ReadMemoryResult(

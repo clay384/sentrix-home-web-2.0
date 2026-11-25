@@ -48,9 +48,18 @@ def occurrence_name(record: PersonOccurrenceRecord) -> str:
 
 
 def occurrence_label(record: PersonOccurrenceRecord) -> str:
-    """模型可见的人物标签。获准状态用姓名，否则用稳定标签。"""
+    """模型可见的人物标签。获准状态用姓名，否则保留已有的稳定标签。
+
+    已有 ``本图…`` / ``人物…`` 标签是稳定标识，不因为身份未确认就换一个；
+    看起来像姓名的文本也不会被当成姓名使用。
+    """
     name = occurrence_name(record)
-    return name or stable_person_label(record.person_id or "")
+    if name:
+        return name
+    label = str(record.display_label or "")
+    if label.startswith(("人物…", "本图…")):
+        return label
+    return stable_person_label(record.person_id or "")
 
 
 def participant_name(status: str, name: str) -> str:

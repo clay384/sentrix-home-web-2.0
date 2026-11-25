@@ -56,15 +56,15 @@ def _row_to_result_set(row: sqlite3.Row) -> ResultSet:
         created_at=datetime.fromisoformat(row["created_at"]),
         evidence_classes=dict(json.loads(row["evidence_classes_json"] or "{}")),
         graph_provenance=dict(json.loads(row["graph_provenance_json"] or "{}")),
-        entries=_entries(row["entries_json"] if "entries_json" in row.keys() else "[]"),
+        entries=_entries(row["entries_json"] if "entries_json" in row.keys() else "[]"),  # noqa: SIM118
         query_spec=dict(json.loads(row["query_spec_json"] or "{}"))
-        if "query_spec_json" in row.keys()
+        if "query_spec_json" in row.keys()  # noqa: SIM118
         else {},
         coverage=dict(json.loads(row["coverage_json"] or "{}"))
-        if "coverage_json" in row.keys()
+        if "coverage_json" in row.keys()  # noqa: SIM118
         else {},
         continuation=dict(json.loads(row["continuation_json"] or "{}"))
-        if "continuation_json" in row.keys()
+        if "continuation_json" in row.keys()  # noqa: SIM118
         else {},
     )
 

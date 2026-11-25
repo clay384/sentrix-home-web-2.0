@@ -15,7 +15,6 @@ from sentrix.application.assistant.run_turn import RunTurn
 from sentrix.application.assistant.tool_reads import MemoryReadTools
 from sentrix.application.assistant.tools import AssistantToolbox, ToolLimits
 from sentrix.application.memories.search_events import SearchEventDocuments
-from sentrix.application.retrieval.search_memories import SearchMemories
 from sentrix.application.retrieval.evaluate_conditions import EvaluateConditions
 from sentrix.application.retrieval.retrieve_entity import RetrieveEntity
 from sentrix.application.retrieval.retrieve_evidence import RetrieveEvidence
@@ -24,6 +23,7 @@ from sentrix.application.retrieval.retrieve_lexical import RetrieveLexical
 from sentrix.application.retrieval.retrieve_metadata import RetrieveMetadata
 from sentrix.application.retrieval.retrieve_text_ann import RetrieveTextAnn
 from sentrix.application.retrieval.retrieve_visual import RetrieveVisual
+from sentrix.application.retrieval.search_memories import SearchMemories
 from sentrix.domain.assistant.ports import ReasoningChatModel
 from sentrix.domain.assistant.profile import CLOUD_PROFILE, DEFAULT_PROFILE, REASONING_PROFILE, TurnProfile
 
@@ -55,7 +55,8 @@ def build_retrieve_evidence(container: Container) -> RetrieveEvidence:
             confirmed_people=_confirmed_people(container),
         ),
         graph=RetrieveGraph(graph=container.memory_graph),
-        utility=container.visual_evidence_utility,
+        # 普通 search 不再调用视觉模型复核相关性；显式查看只走 inspect_asset。
+        utility=None,
         utility_concurrency=container.settings.utility_vlm_concurrency,
         assets=container.asset_repository,
         media_storage=container.media_storage,
