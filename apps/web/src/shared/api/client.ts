@@ -385,8 +385,13 @@ export interface AssistantProgressEvent {
 
 export interface AssistantAttachment {
   handle: string;
-  asset_id: string;
-  file_name: string;
+  /** 资产对象才有的字段；事件交付用 event_id + document_id。 */
+  asset_id?: string;
+  file_name?: string;
+  object_kind?: string;
+  event_id?: string;
+  document_id?: string;
+  document_revision?: number;
   media_type?: string;
   source_type?: string;
   source_id?: string;

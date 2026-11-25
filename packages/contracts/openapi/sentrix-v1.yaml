@@ -4375,9 +4375,27 @@ components:
         asset_id:
           type: string
           title: Asset Id
+          default: ''
         file_name:
           type: string
           title: File Name
+          default: ''
+        object_kind:
+          type: string
+          title: Object Kind
+          default: asset
+        event_id:
+          type: string
+          title: Event Id
+          default: ''
+        document_id:
+          type: string
+          title: Document Id
+          default: ''
+        document_revision:
+          type: integer
+          title: Document Revision
+          default: 0
         media_type:
           type: string
           title: Media Type
@@ -4413,8 +4431,6 @@ components:
       type: object
       required:
       - handle
-      - asset_id
-      - file_name
       title: AttachmentSummary
     BackfillRequest:
       properties:

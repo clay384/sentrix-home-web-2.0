@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sentrix://contracts/agent-trace-v1.json",
+  "title": "Sentrix Agent trace v1",
+  "description": "一次问答回合的工具、检索子步骤、模型逻辑调用、provider 尝试与 final 账本。API 与 PhotoBench 分别消费这份 JSON 协议，不跨包 import。",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "agent-trace-v1" },
+    "run_id": { "type": "string" },
+    "qa_id": { "type": "string" },
+    "turn_id": { "type": "string" },
+    "attempt_no": { "type": "integer", "minimum": 1 },
+    "scope_id": { "type": "string" },
+    "tool_spans": { "type": "array", "items": { "$ref": "#/$defs/toolSpan" } },
+    "retrieval_spans": { "type": "array", "items": { "$ref": "#/$defs/retrievalSpan" } },
+    "model_calls": { "type": "array", "items": { "$ref": "#/$defs/modelCall" } },
+    "provider_attempts": { "type": "array", "items": { "$ref": "#/$defs/providerAttempt" } },
+    "final": { "$ref": "#/$defs/final" },
+    "telemetry_complete": { "type": "boolean" },
+    "telemetry_producers": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["schema_version", "turn_id", "telemetry_complete"],
+  "$defs": {
+    "toolSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "span_id": { "type": "string" },
+        "parent_span_id": { "type": "string" },
+        "origin": { "type": "string", "enum": ["planner", "agent", "runtime"] },
+        "tool": { "type": "string" },
+        "granularity": { "type": "string", "enum": ["", "event", "asset"] },
+        "query_spec_hash": { "type": "string" },
+        "scope_id": { "type": "string" },
+        "started_at": { "type": "string" },
+        "finished_at": { "type": "string" },
+        "duration_ms": { "type": "number" },
+        "cache_hit": { "type": "boolean" },
+        "status": { "type": "string" },
+        "error": { "type": "string" }
+      },
+      "required": ["span_id", "origin", "tool", "status"]
+    },
+    "retrievalSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "span_id": { "type": "string" },
+        "parent_tool_span": { "type": "string" },
+        "channel": { "type": "string" },
+        "provider": { "type": "string" },
+        "content_generation": { "type": "integer" },
+        "index_generation": { "type": "integer" },
+        "candidate_count": { "type": "integer" },
+        "filtered_count": { "type": "integer" },
+        "deduped_count": { "type": "integer" },
+        "returned_count": { "type": "integer" },
+        "conditions": { "type": "object" },
+        "unsupported_conditions": { "type": "array", "items": { "type": "string" } },
+        "index_status": { "type": "string" }
+      },
+      "required": ["span_id", "parent_tool_span", "channel", "index_status"]
+    },
+    "modelCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "logical_call_id": { "type": "string" },
+        "purpose": {
+          "type": "string",
+          "enum": [
+            "planner",
+            "agent",
+            "inspect",
+            "query_embedding",
+            "retrieval_rerank",
+            "runtime_judge",
+            "evaluation_judge"
+          ]
+        },
+        "model": { "type": "string" },
+        "config_fingerprint": { "type": "string" },
+        "trigger": { "type": "string" },
+        "parent_span": { "type": "string" }
+      },
+      "required": ["logical_call_id", "purpose", "model"]
+    },
+    "providerAttempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": { "type": "string" },
+        "logical_call_id": { "type": "string" },
+        "request_id": { "type": "string" },
+        "attempt_no": { "type": "integer", "minimum": 1 },
+        "started_at": { "type": "string" },
+        "finished_at": { "type": "string" },
+        "outcome": {
+          "type": "string",
+          "enum": ["ok", "error", "timeout", "cancelled", "outcome_unknown"]
+        },
+        "input_tokens": { "type": "integer" },
+        "output_tokens": { "type": "integer" },
+        "cached_tokens": { "type": "integer" },
+        "usage_source": { "type": "string", "enum": ["reported", "estimated", "unknown"] },
+        "reserved_tokens": { "type": "integer" }
+      },
+      "required": ["attempt_id", "logical_call_id", "attempt_no", "outcome", "usage_source"]
+    },
+    "final": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stage": { "type": "string", "enum": ["draft", "published"] },
+        "reminder_count": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "reminder_reason": { "type": "string" },
+        "requested_refs": { "type": "array", "items": { "type": "object" } },
+        "resolved_refs": { "type": "array", "items": { "type": "object" } },
+        "view_version": { "type": "string" },
+        "delivered": { "type": "array", "items": { "type": "object" } },
+        "invalid_reasons": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["stage", "reminder_count"]
+    }
+  }
+}

@@ -1082,26 +1082,39 @@ class RunExecution:
         「本来就不用换」（``restarted=False``）不是失败，照常记结果——没有 Manager、
         端点又正好对得上，是 153 上最常见的形态。
         """
-        if self.sentrix_switch is None:
-            if self.runtime_snapshot is not None:
-                raise RuntimeError("Frozen run requires a wired product configuration verifier")
-            return {
-                "ok": False,
-                "error": "sentrix process controller is not wired",
+        if not request.switch_model:
+            # reuse/冻结运行明确不切服务：切换等于把被测记忆与答题模型一起改掉。
+            # 冻结 run 仍核对实际配置；没有冻结规格时只报告“未请求切换”。
+            result = {
+                "ok": True,
                 "restarted": False,
+                "endpoint": request.model_base_url or "",
+                "reason": "model_switch_not_requested",
             }
-        observed = self.client.diagnostics() if request.switch_model else {}
-        actual = str((observed.get("runtime_configuration") or {}).get("vlm_base_url") or "")
-        if request.switch_model and _same_model_endpoint(actual, request.model_base_url):
-            result = {"ok": True, "restarted": False, "endpoint": actual, "reason": "verified_live_endpoint"}
+            if self.runtime_snapshot is None:
+                return result
+            observed = self.client.diagnostics()
         else:
-            outcome = self.sentrix_switch.ensure_endpoint(request.model_base_url)
-            if not outcome.ok:
-                raise RuntimeError(
-                    f"could not point Sentrix at {outcome.endpoint or '(none)'}: {outcome.error}"
-                )
-            result = outcome.to_state()
-            observed = self.client.diagnostics() if self.runtime_snapshot is not None else {}
+            if self.sentrix_switch is None:
+                if self.runtime_snapshot is not None:
+                    raise RuntimeError("Frozen run requires a wired product configuration verifier")
+                return {
+                    "ok": False,
+                    "error": "sentrix process controller is not wired",
+                    "restarted": False,
+                }
+            observed = self.client.diagnostics()
+            actual = str((observed.get("runtime_configuration") or {}).get("vlm_base_url") or "")
+            if _same_model_endpoint(actual, request.model_base_url):
+                result = {"ok": True, "restarted": False, "endpoint": actual, "reason": "verified_live_endpoint"}
+            else:
+                outcome = self.sentrix_switch.ensure_endpoint(request.model_base_url)
+                if not outcome.ok:
+                    raise RuntimeError(
+                        f"could not point Sentrix at {outcome.endpoint or '(none)'}: {outcome.error}"
+                    )
+                result = outcome.to_state()
+                observed = self.client.diagnostics() if self.runtime_snapshot is not None else {}
         if self.runtime_snapshot is not None:
             expected = self.runtime_snapshot.connection()
             effective = observed.get("runtime_configuration")

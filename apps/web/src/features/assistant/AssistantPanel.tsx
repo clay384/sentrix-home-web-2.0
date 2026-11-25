@@ -11,6 +11,7 @@ import {
   type ConversationDetail,
 } from "../../shared/api/client";
 import { Lightbox } from "../../shared/ui/Lightbox";
+import { TimelineEventDetail } from "../timeline/TimelineEventDetail";
 import { ResultSetWall } from "./ResultSetWall";
 import { TurnTimeline, isTerminalStatus } from "./TurnTimeline";
 import { useTurnStream, waitForTurnAcceptance } from "./useTurnStream";
@@ -146,6 +147,8 @@ export function AssistantPanel({
   const [live, setLive] = useState<{ conversationId: string; key: string } | null>(null);
   // 交付照片点开是全屏看图，不是新标签打开原文件。
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+  // 事件交付打开已有事件详情（含成员），不另造事件页。
+  const [eventDetailId, setEventDetailId] = useState<string>("");
   const progressRef = useRef<AssistantProgressEvent[]>([]);
   const historyToken = useRef(0);
   const pollTimers = useRef<Map<string, number>>(new Map());
@@ -507,12 +510,21 @@ export function AssistantPanel({
                 <ul className="assistant-photos">
                   {exchange.attachments.map((photo) => (
                     <li key={photo.handle}>
-                      {photo.media_type === "text" ? (
+                      {photo.object_kind === "event" ? (
+                        <button
+                          type="button"
+                          className="assistant-event-open"
+                          onClick={() => setEventDetailId(photo.event_id ?? "")}
+                        >
+                          <strong>{photo.title || "相关事件"}</strong>
+                          <small>查看事件详情与成员</small>
+                        </button>
+                      ) : photo.media_type === "text" ? (
                         <details>
                           <summary>{photo.title || photo.source_id || photo.file_name}</summary>
                           <p>{photo.source_type === "email" ? "邮件" : "文档"} · {photo.source_id} · {photo.source_timestamp}</p>
                           <blockquote style={{ whiteSpace: "pre-wrap" }}>{photo.excerpt}</blockquote>
-                          <a href={deliveredPhotoUrl(photo.asset_id, photo.file_name)} target="_blank" rel="noreferrer">查看完整原文</a>
+                          <a href={deliveredPhotoUrl(photo.asset_id ?? "", photo.file_name ?? "")} target="_blank" rel="noreferrer">查看完整原文</a>
                         </details>
                       ) : (
                         <>
@@ -523,13 +535,13 @@ export function AssistantPanel({
                         className="assistant-photo-open"
                         onClick={() =>
                           setLightbox({
-                            src: deliveredPhotoUrl(photo.asset_id, photo.file_name),
+                            src: deliveredPhotoUrl(photo.asset_id ?? "", photo.file_name ?? ""),
                             caption: "相关照片",
                           })
                         }
                       >
                         <img
-                          src={deliveredPhotoThumbUrl(photo.asset_id)}
+                          src={deliveredPhotoThumbUrl(photo.asset_id ?? "")}
                           alt="相关照片"
                           loading="lazy"
                         />
@@ -555,6 +567,7 @@ export function AssistantPanel({
                 events={events}
                 scopeId={scopeId}
                 busy={busy}
+                onOpenEvent={setEventDetailId}
                 onNextPage={
                   exchange.key === lastKey ? () => runQuestion("下一页") : undefined
                 }
@@ -573,6 +586,9 @@ export function AssistantPanel({
           </button>
         ) : null}
       </div>
+      {eventDetailId === "" ? null : (
+        <TimelineEventDetail eventId={eventDetailId} onClose={() => setEventDetailId("")} />
+      )}
       {lightbox === null ? null : (
         <Lightbox
           src={lightbox.src}
