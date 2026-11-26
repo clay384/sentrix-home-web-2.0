@@ -50,6 +50,9 @@ class SceneWindow:
     start_sec: float
     end_sec: float
     selected_timestamp_sec: float | None = None
+    # 选帧器的分组标签。它决定哪些帧交给同一次组观察，**不是** scene index：
+    # 长视频按比例放大窗口后，一个 selection_group 仍可能对应多个 scene。
+    selection_group: int | None = None
 
     @property
     def keyframe_timestamp_sec(self) -> float:

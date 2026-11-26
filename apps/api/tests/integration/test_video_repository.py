@@ -299,6 +299,52 @@ def test_cleanup_derivatives_removes_scenes_and_their_rows(migrations_ready_db: 
     assert SqliteAssetRepository(migrations_ready_db).get("asset_video") is not None
 
 
+def test_video_memory_records_round_trip_and_cleanup_removes_them(
+    migrations_ready_db: Database,
+):
+    """原生记录按 (video_id, record_id) 幂等；重处理后旧组不能继续被读到。"""
+    SqliteAssetRepository(migrations_ready_db).add(_asset("asset_video"))
+    repository = SqliteVideoRepository(migrations_ready_db)
+    group = {"group_id": "asset_video:group:1", "caption": "海边", "status": "complete"}
+
+    repository.save_video_memory_record("asset_video", "asset_video:group:1", group)
+
+    assert repository.read_video_memory_record("asset_video", "asset_video:group:1") == group
+    assert repository.read_video_memory_record("asset_video", "missing") is None
+    repository.save_video_memory_record(
+        "asset_video", "asset_video:group:1", {"caption": "已重跑"}
+    )
+    assert repository.read_video_memory_record("asset_video", "asset_video:group:1") == {
+        "caption": "已重跑"
+    }
+
+    assert repository.cleanup_derivatives("asset_video") == 0
+    assert repository.read_video_memory_record("asset_video", "asset_video:group:1") is None
+
+
+def test_audio_probe_fields_round_trip_with_video_metadata(migrations_ready_db: Database):
+    """音轨偏移是转写视频时间基准，必须和视频元数据一起落库、一起读回。"""
+    SqliteAssetRepository(migrations_ready_db).add(_asset("asset_video"))
+    repository = SqliteVideoRepository(migrations_ready_db)
+    metadata = VideoMetadata(
+        duration_sec=60.0,
+        audio_probed=True,
+        audio_stream_index=1,
+        audio_source_start_sec=0.25,
+        audio_duration_sec=59.5,
+    )
+
+    repository.save_probe("asset_video", VideoProbe(metadata=metadata))
+    probe = repository.probe("asset_video")
+
+    assert probe is not None
+    assert probe.metadata is not None
+    assert probe.metadata.audio_probed is True
+    assert probe.metadata.audio_stream_index == 1
+    assert probe.metadata.audio_source_start_sec == pytest.approx(0.25)
+    assert probe.metadata.audio_duration_sec == pytest.approx(59.5)
+
+
 def test_list_video_scenes_orders_and_filters_by_source(migrations_ready_db: Database):
     SqliteAssetRepository(migrations_ready_db).add(_asset("asset_a"))
     SqliteAssetRepository(migrations_ready_db).add(_asset("asset_b"))

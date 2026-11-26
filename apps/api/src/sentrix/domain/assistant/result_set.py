@@ -39,16 +39,31 @@ class ResultSetEntry:
     authority_fingerprint: str = ""
     stale: bool = False
     stale_reason: str = ""
+    # 原始读取来源与定位：图片事件文档 / 视频组 / 视频场景 / 原图 / 原视频 / 关键帧。
+    source_kind: str = ""
+    root_asset_id: str = ""
+    native_locator: Mapping[str, object] = field(default_factory=dict)
+    read_fingerprint: str = ""
 
     def __post_init__(self) -> None:
         if not self.object_id:
             object.__setattr__(self, "object_id", self.asset_id)
         if self.object_kind == "asset" and not self.asset_id:
             object.__setattr__(self, "asset_id", self.object_id)
+        # 历史 entries 没有 source_kind：只能按对象类型确定性落到图片来源。
+        if not self.source_kind:
+            source_kind = (
+                "image_event_document" if self.is_event else "image_asset"
+            )
+            object.__setattr__(self, "source_kind", source_kind)
 
     @property
     def is_event(self) -> bool:
         return self.object_kind == "event"
+
+    def key(self) -> str:
+        """跨来源稳定的对象键；不同来源同 ID 不能合并。"""
+        return f"{self.object_kind}:{self.source_kind}:{self.object_id}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,8 +137,12 @@ class ResultSet:
             return None
         return entry.asset_id
 
-    def handle_for(self, asset_id: str) -> str | None:
+    def handle_for(self, asset_id: str, *, source_kind: str = "") -> str | None:
+        """资产 ID → 句柄。给 ``source_kind`` 时按来源收窄，避免同 ID 碰撞。"""
         for entry in self.objects():
-            if entry.object_kind == "asset" and entry.asset_id == asset_id:
-                return entry.handle
+            if entry.object_kind != "asset" or entry.asset_id != asset_id:
+                continue
+            if source_kind and entry.source_kind != source_kind:
+                continue
+            return entry.handle
         return None

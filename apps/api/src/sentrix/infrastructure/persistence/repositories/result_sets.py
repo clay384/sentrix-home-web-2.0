@@ -42,6 +42,10 @@ def _entries(value: object) -> tuple[ResultSetEntry, ...]:
                 authority_fingerprint=str(row.get("authority_fingerprint") or ""),
                 stale=bool(row.get("stale")),
                 stale_reason=str(row.get("stale_reason") or ""),
+                source_kind=str(row.get("source_kind") or ""),
+                root_asset_id=str(row.get("root_asset_id") or ""),
+                native_locator=dict(row.get("native_locator") or {}),
+                read_fingerprint=str(row.get("read_fingerprint") or ""),
             )
         )
     return tuple(entries)
@@ -89,6 +93,10 @@ class SqliteResultSetRepository:
                 "authority_fingerprint": entry.authority_fingerprint,
                 "stale": entry.stale,
                 "stale_reason": entry.stale_reason,
+                "source_kind": entry.source_kind,
+                "root_asset_id": entry.root_asset_id,
+                "native_locator": dict(entry.native_locator),
+                "read_fingerprint": entry.read_fingerprint,
             }
             for entry in result_set.entries
         ]

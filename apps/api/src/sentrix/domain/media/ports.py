@@ -272,6 +272,16 @@ class VlmObserver(Protocol):
     def observe(self, path: Path) -> ObservationSemantics | None: ...
 
 
+class VideoGroupObserver(Protocol):
+    """有序帧组的联合观察。失败返回 ``None``，不抛、不补造组描述。"""
+
+    def observe_group(self, frames: Sequence[tuple[Path, float]]) -> dict[str, Any] | None: ...
+
+
+class MediaVlmObserver(VlmObserver, VideoGroupObserver, Protocol):
+    """同时支持单图观察与视频组观察的视觉供应商。"""
+
+
 class PhotoInspector(Protocol):
     """拿一个问题去问一张图。实现在 ``infrastructure/media/photo_inspector.py``。
 
@@ -475,7 +485,7 @@ class VideoScenePlanner(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class TranscriptionSegment:
-    """A time-aligned speech segment returned by an ASR service (source-video seconds)."""
+    """A time-aligned speech segment returned by an ASR service (audio-track seconds)."""
 
     start_sec: float
     end_sec: float
@@ -484,7 +494,7 @@ class TranscriptionSegment:
 
 
 class AudioTranscriber(Protocol):
-    """Transcribe speech from a video and return source-timestamped segments."""
+    """Transcribe speech from a video and return audio-track-timestamped segments."""
 
     def transcribe_video(self, path: Path) -> Sequence[TranscriptionSegment]: ...
 
@@ -520,6 +530,16 @@ class VideoRepository(Protocol):
     合在一起会让「谁在写血缘列」在类型上消失——与 ``FaceRepository`` / ``EntityRepository``
     拆开是同一条理由。
     """
+
+    def read_video_memory_record(self, video_id: str, record_id: str) -> dict[str, Any] | None:
+        """读一条原片原生记录（组 / 音轨 / 整片）；没有返回 ``None``，不回退造数据。"""
+        ...
+
+    def save_video_memory_record(
+        self, video_id: str, record_id: str, payload: Mapping[str, Any]
+    ) -> None:
+        """按 ``(video_id, record_id)`` 幂等写入原生 JSON；不改写已有图片记忆表。"""
+        ...
 
     def save_probe(self, asset_id: str, probe: VideoProbe) -> None:
         """把探测结果并进 ``assets.metadata_json``。**必须在资产行落库之后调**（外键）。"""
