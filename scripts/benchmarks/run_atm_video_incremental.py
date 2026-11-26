@@ -610,6 +610,8 @@ def process(
                     "asset_ids": [asset_id],
                     "operation_id": operation_id,
                     "graph_enabled": graph_enabled,
+                    # 逐视频只写该视频的原生记录/事件；scope 级投影留给显式 finalize。
+                    "skip_scope_projections": True,
                 },
                 timeout=process_timeout,
             )

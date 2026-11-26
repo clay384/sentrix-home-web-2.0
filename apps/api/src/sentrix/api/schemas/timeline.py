@@ -277,6 +277,10 @@ class PipelineProcessRequest(BaseModel):
     asset_ids: list[str] = Field(default_factory=list)
     operation_id: str | None = Field(default=None, min_length=1, max_length=128)
     graph_enabled: bool = True
+    # 逐视频构建时跳过全 scope 的 participant/graph/family/insights 收尾；
+    # 这些投影与影响范围无关，按每个视频跑一遍会让 533 个视频变成不可用。
+    # 需要时由显式 finalize 一次补齐，不能把它当成视频本身的完成条件。
+    skip_scope_projections: bool = False
 
 
 class MemoryGraphBuildResponse(BaseModel):

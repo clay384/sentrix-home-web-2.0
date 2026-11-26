@@ -638,32 +638,47 @@ def _execute_pipeline(
             raise ValueError("some event summaries failed during pipeline finalization")
         timings = dict(result.timings)
 
-        with stage_timings.measure("finalize"):
-            participant_started = time.perf_counter()
-            with stage_timings.measure("participant_projection"):
-                observations = container.observation_repository.list_scope(request.scope_id, limit=100000)
-                _confirmed_person_events(container).refresh_participants([item.id for item in observations])
-            timings["participant_projection"] = round(time.perf_counter() - participant_started, 3)
+        if request.skip_scope_projections:
+            # 逐视频构建只对视频自身的记录负责；这些 scope 级投影不能按视频重复跑。
+            graph = None
+            family_graph = None
+            insights = None
+            for key in (
+                "finalize",
+                "participant_projection",
+                "memory_graph",
+                "causal_graph",
+                "family_graph",
+                "person_insights",
+            ):
+                timings[key] = 0.0
+        else:
+            with stage_timings.measure("finalize"):
+                participant_started = time.perf_counter()
+                with stage_timings.measure("participant_projection"):
+                    observations = container.observation_repository.list_scope(request.scope_id, limit=100000)
+                    _confirmed_person_events(container).refresh_participants([item.id for item in observations])
+                timings["participant_projection"] = round(time.perf_counter() - participant_started, 3)
 
-            graph_started = time.perf_counter()
-            with stage_timings.measure("memory_graph"):
-                graph = refresh_memory_graph(container, request.scope_id) if request.graph_enabled else None
-            timings["memory_graph"] = round(time.perf_counter() - graph_started, 3)
-            timings["causal_graph"] = graph.causal_seconds if graph is not None else 0.0
+                graph_started = time.perf_counter()
+                with stage_timings.measure("memory_graph"):
+                    graph = refresh_memory_graph(container, request.scope_id) if request.graph_enabled else None
+                timings["memory_graph"] = round(time.perf_counter() - graph_started, 3)
+                timings["causal_graph"] = graph.causal_seconds if graph is not None else 0.0
 
-            family_started = time.perf_counter()
-            with stage_timings.measure("family_graph"):
-                family_graph = _maybe_run_family_graph(container, request.scope_id)
-            timings["family_graph"] = round(time.perf_counter() - family_started, 3)
+                family_started = time.perf_counter()
+                with stage_timings.measure("family_graph"):
+                    family_graph = _maybe_run_family_graph(container, request.scope_id)
+                timings["family_graph"] = round(time.perf_counter() - family_started, 3)
 
-            insights_started = time.perf_counter()
-            with stage_timings.measure("person_insights"):
-                insights = _maybe_run_insights(
-                    container,
-                    request.scope_id,
-                    len(request.asset_ids) if finalize_only or resume_interrupted else result.processed,
-                )
-            timings["person_insights"] = round(time.perf_counter() - insights_started, 3)
+                insights_started = time.perf_counter()
+                with stage_timings.measure("person_insights"):
+                    insights = _maybe_run_insights(
+                        container,
+                        request.scope_id,
+                        len(request.asset_ids) if finalize_only or resume_interrupted else result.processed,
+                    )
+                timings["person_insights"] = round(time.perf_counter() - insights_started, 3)
         timings["total"] = round(time.perf_counter() - total_started, 3)
 
     timings.update(stage_timings.walls())
