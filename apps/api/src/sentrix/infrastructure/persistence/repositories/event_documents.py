@@ -285,29 +285,47 @@ def _refresh_search_terms(
 ) -> None:
     connection.execute("DELETE FROM event_search_terms WHERE event_id = ?", (document.event_id,))
     connection.execute("DELETE FROM event_search_fts WHERE event_id = ?", (document.event_id,))
-    terms: list[tuple[str, str, str]] = []
+    # 每条证据引用写一行，而不是把多个引用逗号拼起来。拼接后下游只能按 ``startswith``
+    # 猜第一个 id，revision 与第二个引用都会混进来——命中理由就不可复算了。
+    terms: list[tuple[str, str, str, str]] = []
 
-    def add(field_type: str, value: str, evidence_ref: str = "", channel: str = "") -> None:
+    def add(
+        field_type: str,
+        value: str,
+        evidence_refs: Sequence[str] | str = "",
+        channel: str = "",
+    ) -> None:
         normalized = normalize_text(value)
-        if normalized:
-            terms.append((field_type, normalized, evidence_ref or channel))
+        if not normalized:
+            return
+        refs = (
+            (evidence_refs,)
+            if isinstance(evidence_refs, str)
+            else tuple(evidence_refs)
+        )
+        refs = tuple(dict.fromkeys(item for item in refs if item)) or ("",)
+        for ref in refs:
+            terms.append((field_type, normalized, ref, channel))
 
     for value in (document.title, document.short_summary, document.summary):
-        add("summary", value, f"document:{document_id}", "event_document")
+        add("summary", value, f"document:{document_id}", "document")
     for item in document.content_items:
-        add("content", item.text, ",".join(item.evidence_refs), item.source)
+        refs = tuple(item.evidence_refs)
+        if not refs and item.observation_id:
+            refs = (f"observation:{item.observation_id}@{item.observation_revision}",)
+        add("content", item.text, refs, item.source)
     for person in document.participants:
         add("participant", person.verified_name, person.person_id, "identity")
         for description in person.descriptions:
             add("participant", description, person.person_id, "face_description")
     for value in document.place.physical_locations:
-        add("physical_place", value, ",".join(document.place.evidence_refs), "asset_place")
+        add("physical_place", value, document.place.evidence_refs, "asset_place")
     for value in document.place.scene:
         add("scene", value, "", "observation")
     for value in document.time.member_dates:
         add("member_date", value, "", "capture_time")
     add("event_id", document.event_id, "", "event")
-    for field_type, value, evidence_ref in dict.fromkeys(terms):
+    for field_type, value, evidence_ref, channel in dict.fromkeys(terms):
         term_id = f"eterm_{uuid.uuid4().hex[:16]}"
         connection.execute(
             "INSERT INTO event_search_terms("
@@ -322,7 +340,7 @@ def _refresh_search_terms(
                 field_type,
                 value,
                 evidence_ref,
-                field_type,
+                channel or field_type,
                 now,
                 now,
             ),
@@ -471,7 +489,14 @@ class SqliteEventDocumentRepository:
             ).fetchall()
         return tuple(_row_to_document(row) for row in rows)
 
-    def search_terms(self, query: str, *, scope_id: str | None, limit: int) -> Sequence[EventSearchHit]:
+    def search_terms(
+        self,
+        query: str,
+        *,
+        scope_id: str | None,
+        limit: int,
+        eligible_event_ids: frozenset[str] | None = None,
+    ) -> Sequence[EventSearchHit]:
         tokens = query_tokens(query)
         if not tokens:
             return ()
@@ -497,15 +522,20 @@ class SqliteEventDocumentRepository:
                 continue
             for row in rows:
                 event_id = str(row["event_id"])
+                if eligible_event_ids is not None and event_id not in eligible_event_ids:
+                    continue
                 matched.setdefault(event_id, set()).add(token)
                 documents[event_id] = str(row["document_id"])
                 fields.setdefault(event_id, set()).add(str(row["field_type"]))
                 if row["evidence_ref"]:
-                    refs.setdefault(event_id, set()).add(str(row["evidence_ref"]))
-                if str(row["field_type"]) == "content" and row["evidence_ref"]:
                     ref = str(row["evidence_ref"])
-                    if ref.startswith("observation:"):
-                        observations.setdefault(event_id, set()).add(ref.split(":", 1)[1])
+                    refs.setdefault(event_id, set()).add(ref)
+                    if str(row["field_type"]) == "content" and ref.startswith("observation:"):
+                        # 引用形如 ``observation:obs_xxx@3``；旧的 ``split(":", 1)[1]``
+                        # 把 ``@revision`` 也带进了 observation id。
+                        observations.setdefault(event_id, set()).add(
+                            ref[len("observation:") :].split("@", 1)[0]
+                        )
         active = self.active_for_events(list(matched))
         hits: list[EventSearchHit] = []
         for event_id, tokens_hit in matched.items():
@@ -535,6 +565,35 @@ class SqliteEventDocumentRepository:
                 " created_at = excluded.created_at",
                 (scope_id, old_event_id, new_event_id, datetime.now(UTC).isoformat()),
             )
+
+    def count_active(self, scope_id: str | None) -> int:
+        clause = " WHERE status = 'active'"
+        params: list[object] = []
+        if scope_id:
+            clause += " AND scope_id = ?"
+            params.append(scope_id)
+        with self._database.connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM event_documents" + clause, tuple(params)
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def canonical_event_id(self, event_id: str) -> tuple[str, str]:
+        """redirect 归一到当前事件；循环/超限返回 ``(原 id, 原因)``，不静默选一个。"""
+        with self._database.connect() as connection:
+            seen: set[str] = set()
+            current = event_id
+            for _ in range(8):
+                if current in seen:
+                    return event_id, "redirect_cycle"
+                seen.add(current)
+                row = connection.execute(
+                    "SELECT new_event_id FROM event_redirects WHERE old_event_id = ?", (current,)
+                ).fetchone()
+                if row is None:
+                    return current, ""
+                current = str(row["new_event_id"])
+            return event_id, "redirect_limit"
 
     def redirect_target(self, event_id: str) -> str | None:
         with self._database.connect() as connection:

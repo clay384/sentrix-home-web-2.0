@@ -68,8 +68,8 @@ _failure = failure
 # 1.0 ``tools.py:2125`` 的 ``arguments.get("question") or "请描述这张照片"``。
 DEFAULT_INSPECT_QUESTION = "请描述这张照片"
 
-DEFAULT_SEARCH_LIMIT = 6
-MAX_SEARCH_LIMIT = 6
+DEFAULT_SEARCH_LIMIT = 20
+MAX_SEARCH_LIMIT = 20
 
 _WHO_SUFFIX = re.compile(r"(?:请问\s*)?([^，。？！?！]{1,80}?)\s*是谁(?:呀|啊|呢)?")
 _WHO_PREFIX = re.compile(r"(?:请问\s*)?谁是\s*([^，。？！?！]{1,80})")
@@ -281,14 +281,16 @@ class AssistantToolbox:
         ``unknown_result_set``（实测 41 次）。按顺序尝试，第一个存在且 scope 匹配的胜出。
         """
         candidates = [result_set_id, *fallback_result_set_ids]
-        result_set = None
+        result_sets = []
+        seen_sets: set[str] = set()
         for candidate in candidates:
-            if not candidate:
+            if not candidate or candidate in seen_sets:
                 continue
+            seen_sets.add(candidate)
             found = self._result_sets.get(candidate)
             if found is not None and found.scope_id == scope_id:
-                result_set = found
-                break
+                result_sets.append(found)
+        result_set = result_sets[0] if result_sets else None
         if result_set is None:
             # **空交付在没有结果集时是合法的。** 模型明确回答「这轮不交图」，
             # 不该因为一次检索都没做就变成 unknown_result_set。
@@ -336,7 +338,25 @@ class AssistantToolbox:
             if len(attachments) >= MAX_DELIVERED_OBJECTS:
                 break
             seen.add(handle)
-            entry = result_set.resolve_object(handle)
+            # 统一解析器优先：裸短句柄在本回合有歧义时必须拒绝，不能因为当前结果集
+            # 恰好也有一个同名 handle 就任选一个。
+            if self._reads is not None:
+                ref = self._reads.resolve_deliverable(handle, scope_id=scope_id)
+                if ref is None:
+                    rejected.append(handle)
+                    continue
+                attachment = self._attachment_for_ref(ref, handle, scope_id=scope_id)
+                if attachment is None:
+                    rejected.append(handle)
+                    continue
+                attachments.append(attachment)
+                continue
+            # 旧装配（没有统一读取器）保底走结果集条目。
+            entry = None
+            for candidate_set in result_sets:
+                entry = candidate_set.resolve_object(handle)
+                if entry is not None:
+                    break
             if entry is None:
                 rejected.append(handle)
                 continue
@@ -404,6 +424,81 @@ class AssistantToolbox:
                 "note": "这些素材已经展示给用户了。",
             },
             attachments=tuple(attachments),
+        )
+
+    def cite_objects(
+        self,
+        citations: Sequence[Mapping[str, Any]],
+        *,
+        scope_id: str,
+        allowed_result_set_ids: Sequence[str] = (),
+    ) -> tuple[Attachment, ...]:
+        """``final_answer.source_citations``：只接受本回合实际返回/读取过的对象。
+
+        引用有效 != 内容被核实：这里只校验对象确实在本轮结果里出现过，信任状态仍由
+        工具事实（``facts_from_state``）决定。旧短句柄在本回合有歧义时明确拒绝。
+        """
+        allowed = set(allowed_result_set_ids)
+        items: list[Attachment] = []
+        seen: set[tuple[str, str]] = set()
+        for citation in citations[:50]:
+            if not isinstance(citation, Mapping):
+                raise ValueError("source_citation_invalid")
+            set_id = str(citation.get("result_set_id") or "").strip()
+            handle = str(
+                citation.get("handle")
+                or citation.get("ref_token")
+                or citation.get("object_id")
+                or ""
+            ).strip()
+            if not handle:
+                raise ValueError("source_citation_missing_handle")
+            if set_id and set_id not in allowed:
+                raise ValueError("source_citation_unknown_result_set")
+            token = f"{set_id}:{handle}" if set_id and ":" not in handle else handle
+            ref = (
+                self._reads.resolve_deliverable(token, scope_id=scope_id)
+                if self._reads is not None
+                else None
+            )
+            if ref is None:
+                raise ValueError("source_citation_unresolved")
+            attachment = self._attachment_for_ref(ref, handle, scope_id=scope_id)
+            if attachment is None:
+                raise ValueError("source_citation_unavailable")
+            key = (attachment.object_kind, attachment.event_id or attachment.asset_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(attachment)
+        return tuple(items)
+
+    def _attachment_for_ref(
+        self, ref, handle: str, *, scope_id: str
+    ) -> Attachment | None:
+        if ref.is_event:
+            if ref.stale or not ref.document_id:
+                return None
+            return Attachment(
+                handle=handle,
+                object_kind="event",
+                event_id=ref.object_id,
+                document_id=ref.document_id,
+                document_revision=ref.document_revision,
+                title=(
+                    self._reads.label_ref(ref, scope_id=scope_id)
+                    if self._reads is not None
+                    else ""
+                ),
+            )
+        asset = self._assets.get(ref.object_id)
+        if asset is None or asset.scope_id != scope_id or asset.media_type is MediaType.TEXT:
+            return None
+        return Attachment(
+            handle=handle,
+            asset_id=asset.id,
+            file_name=asset.file_name,
+            media_type=asset.media_type.value,
         )
 
     # ---- query_photo_people -------------------------------------------------

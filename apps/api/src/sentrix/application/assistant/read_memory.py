@@ -45,9 +45,20 @@ def _iso(value: datetime | None) -> str:
     return value.isoformat() if value is not None else ""
 
 
+class UnknownFields(ValueError):
+    def __init__(self, fields: Sequence[str]) -> None:
+        super().__init__("unknown_fields:" + ",".join(fields))
+        self.fields = tuple(fields)
+
+
 def _selected(payload: Mapping[str, object], fields: Sequence[str]) -> Mapping[str, object]:
     if not fields:
         return payload
+    unknown = sorted(set(fields) - set(payload))
+    if unknown:
+        # 旧实现按交集投影，拼错字段名会静默返回空对象；调用方无法区分
+        # 「字段确实是空」与「字段名不存在」。
+        raise UnknownFields(unknown)
     return {key: value for key, value in payload.items() if key in fields}
 
 
@@ -56,16 +67,31 @@ class ReadMemory:
         self._views = views
 
     def execute(self, request: ReadMemoryRequest) -> ReadMemoryResult:
-        if request.relation not in {"self", "events", "assets"}:
+        valid_relations = (
+            {"self", "assets"}
+            if request.object_kind is ObjectKind.EVENT
+            else {"self", "events"}
+        )
+        if request.relation not in valid_relations:
             return ReadMemoryResult(ok=False, reason=f"unsupported_relation:{request.relation}")
-        if request.object_kind is ObjectKind.EVENT:
-            return self._event(request)
-        return self._asset(request)
+        try:
+            if request.object_kind is ObjectKind.EVENT:
+                return self._event(request)
+            return self._asset(request)
+        except UnknownFields as error:
+            return ReadMemoryResult(ok=False, reason=str(error))
 
     def _event(self, request: ReadMemoryRequest) -> ReadMemoryResult:
         view = self._views.event(request.object_id, scope_id=request.scope_id)
-        if view is None:
-            return ReadMemoryResult(ok=False, reason="event_missing_or_cross_scope")
+        if view is None or view.stale_reason in {
+            "event_missing_or_cross_scope",
+            "redirect_cycle",
+            "redirect_limit",
+        }:
+            # 空壳视图不是「读取成功但字段为空」；它必须作为 missing 返回。
+            return ReadMemoryResult(
+                ok=False, reason=view.stale_reason if view is not None else "event_missing_or_cross_scope"
+            )
         if request.relation == "assets":
             offset = self._offset(request.continuation)
             window = view.members[offset : offset + request.limit]
@@ -82,6 +108,8 @@ class ReadMemory:
                                 "media_type": member.media_type,
                                 "captured_at": _iso(member.captured_at),
                                 "text": member.text,
+                                "place": member.place,
+                                "file_name": member.file_name,
                             }
                             for member in window
                         ],
@@ -125,6 +153,8 @@ class ReadMemory:
                     "media_type": member.media_type,
                     "captured_at": _iso(member.captured_at),
                     "text": member.text,
+                    "place": member.place,
+                    "file_name": member.file_name,
                 }
                 for member in view.members
             ],
@@ -250,6 +280,8 @@ class ReadMemory:
             ],
             "place": (
                 {
+                    "display_place": view.place.display(),
+                    "precise_address": view.place.precise_address,
                     "province": view.place.admin.province,
                     "city": view.place.admin.city,
                     "district": view.place.admin.district,

@@ -127,10 +127,14 @@ SYSTEM_PROMPT = """你是这个家庭相册的图片记忆助手。用日常说�
 - 可以从事件查看成员，也可以从资产查看关联事件；没有归属就如实说未归属，不要编造事件。
 - 用户问“那次旅行/那天”时优先按事件回答；问“这张照片”时按资产回答；需要图片时交付资产。
 - 交付事件不等于交付它的全部成员照片；题目要求图片时，显式交付资产。
+- 用户要你“找照片/列出照片/recall photos”时，回答正文必须逐张写出 file_name（例如 20240930_132654.jpg），可以附描述；只写日期或画面内容不算给出了照片。事件成员的 file_name 在 read_memory(relation=assets) 的 members 里。
 
 【检索与读取】
 - 需要照片或记忆时必须先检索，不要凭印象回答。只使用工具返回的事实，不编造数字、日期、人名或地点。
-- 检索结果已带完整字段，可直接引用；需要更多成员或关联对象时用 read_memory 续读，不必为“取证”重复调用。
+- search_memories 的 content 是**有界预览**（event 的 members/content_items 最多 4 条、单条文本 300 字；asset 的 OCR/正文也有截断）。完整 OCR/正文/成员/关联必须用 read_memory 读取（事件用 relation=assets），不要假设预览就是全文；检索候选不等于已经读过。
+- 记忆描述是中文：检索词优先用简体中文实词（人名、地名等专名可保留原文）；用户用外文提问时，先把关键概念译成中文再检索。
+- 问题含日期/上周/去年/某月时，时间条件必须放进 filters.time（例如 filters.time="2024年4月"）；只把日期写进 query 文本不会参与时间过滤。
+- 需要权威 OCR/完整正文/成员资产时先 read_memory；需要看图确认菜单/招牌/图中文字/服饰/动作等细节时，用 inspect_asset 对相关资产做一次临时查看，不要只凭预览或摘要断定“看不出来”。
 - 事件正文只在发布快照与当前成员一致时作为当前内容；stale_reason 时以实时字段为准并说明摘要未更新。
 - 一轮可以补查、改词、换粒度；但不要用同一条件反复检索。
 
@@ -199,6 +203,9 @@ STALLED_NUDGE = "连续调用未取得新证据。不要重试刚被拒的工具
 
 # 连续几轮全白跑之后提醒。取 2：一轮是偶发（某张图刚好读不到字），两轮就是卡住了。
 STALLED_ROUNDS_BEFORE_NUDGE = 2
+# 提醒之后还给一轮机会；第三轮仍然没有新证据就强制收尾。弱模型会把「重复调用被拒」
+# 当成可重试错误，实测能连撞 40+ 步直到墙钟；提示词推不动时必须有循环级的硬闸。
+STALLED_ROUNDS_HARD_STOP = 20
 
 # ---- 收尾前的三条一次性提醒（1.0 ``runtime.py:2540-2660``）----------------------
 #
@@ -236,6 +243,32 @@ _CHAT_ONLY = re.compile(
     r"写一|写个|改一|翻译|解释一下什么是|什么是|怎么用|步骤|教程",
     re.IGNORECASE,
 )
+
+
+_MALFORMED_ANSWER = (
+    re.compile(r'"answer"\s*:\s*"((?:\\.|[^"\\])*)"', re.S),
+    re.compile(r'"content"\s*:\s*"((?:\\.|[^"\\])*)"', re.S),
+    re.compile(r'"body"\s*:\s*"((?:\\.|[^"\\])*)"', re.S),
+    re.compile(r'"reason"\s*:\s*"((?:\\.|[^"\\])*)"', re.S),
+    re.compile(r'<parameter\s+name="answer"\s*>(.*?)(?:</parameter>|$)', re.S),
+)
+
+
+def _answer_from_malformed_arguments(raw: str) -> str:
+    """云端端点偶尔把 final_answer 拼成 JSON/XML 混合体；尽力把正文救回来。"""
+    text = str(raw or "")
+    for pattern in _MALFORMED_ANSWER:
+        match = pattern.search(text)
+        if not match:
+            continue
+        value = match.group(1)
+        try:
+            value = json.loads('"' + value + '"')
+        except (TypeError, ValueError, json.JSONDecodeError):
+            value = value.replace('\\n', '\n').replace('\\"', '"')
+        if str(value).strip():
+            return str(value).strip()
+    return ""
 
 
 def _call_arguments(call: ToolCall) -> Mapping[str, Any]:
@@ -414,13 +447,30 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
             "complete": all(
                 "returned_asset_ids" in record.observation
                 for record in state.records
-                if record.status == "ok" and record.tool in RETRIEVAL_TOOLS
+                if record.status == "ok" and record.tool == "search_memories"
             ),
+            # 分层口径：search 直接候选与 read_memory 展开的成员不能混成一个召回集。
             "asset_ids": list(
                 dict.fromkeys(
                     str(asset_id)
                     for record in state.records
-                    if record.status == "ok" and record.tool in RETRIEVAL_TOOLS
+                    if record.status == "ok" and record.tool == "search_memories"
+                    for asset_id in record.observation.get("returned_asset_ids", [])
+                )
+            ),
+            "member_asset_ids": list(
+                dict.fromkeys(
+                    str(asset_id)
+                    for record in state.records
+                    if record.status == "ok" and record.tool == "search_memories"
+                    for asset_id in record.observation.get("member_asset_ids", [])
+                )
+            ),
+            "read_expanded_asset_ids": list(
+                dict.fromkeys(
+                    str(asset_id)
+                    for record in state.records
+                    if record.status == "ok" and record.tool == "read_memory"
                     for asset_id in record.observation.get("returned_asset_ids", [])
                 )
             ),
@@ -455,6 +505,13 @@ def _step_id(state: TaskState) -> str:
     return f"step_{state.model_steps}"
 
 
+def _read_returned_visible_text(record: ToolCallRecord) -> bool:
+    """read_memory 的资产 payload 是否真的带回了 OCR。"""
+    payload = record.observation.get("payload")
+    observation = payload.get("observation") if isinstance(payload, Mapping) else None
+    return isinstance(observation, Mapping) and bool(str(observation.get("ocr_text") or "").strip())
+
+
 def _attempted_evidence_types(state: TaskState) -> set[EvidenceType]:
     """这一轮**被调用过的工具**合起来声明能满足的证据类型。
 
@@ -464,8 +521,13 @@ def _attempted_evidence_types(state: TaskState) -> set[EvidenceType]:
     attempted: set[EvidenceType] = set()
     for record in state.records:
         spec = TOOLS_BY_NAME.get(record.tool)
-        if spec is not None:
-            attempted.update(spec.satisfies)
+        if spec is None:
+            continue
+        types = set(spec.satisfies)
+        if record.tool == "read_memory" and record.status == "ok":
+            if not _read_returned_visible_text(record):
+                types.discard(EvidenceType.VISIBLE_TEXT)
+        attempted.update(types)
     return attempted
 
 
@@ -566,7 +628,7 @@ def _compact_latest_preview_round_trip(
             payload = json.loads(message.content)
         except (TypeError, json.JSONDecodeError):
             continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("preview"), list):
+        if not isinstance(payload, dict):
             continue
         try:
             level = int(payload.get("_context_compaction_level") or 0)
@@ -574,6 +636,55 @@ def _compact_latest_preview_round_trip(
             level = 0
         if level >= max_level:
             return None
+        if isinstance(payload.get("objects"), list):
+            # 新统一检索契约：objects[*].content 是预览。压缩时保留全部
+            # handle/ref_token/元数据，只把正文缩成标题与短摘要——模型仍能
+            # 用 read_memory/inspect_asset 取完整内容。
+            limit = 200 if level == 0 else (120 if level == 1 else 60)
+            objects = []
+            for original in payload["objects"]:
+                if not isinstance(original, dict):
+                    objects.append(original)
+                    continue
+                obj = dict(original)
+                content = obj.get("content")
+                if isinstance(content, Mapping):
+                    slim: dict[str, object] = {}
+                    for key in (
+                        "title",
+                        "event_type",
+                        "summary",
+                        "short_summary",
+                        "ocr_text",
+                        "captured_at",
+                    ):
+                        value = content.get(key)
+                        if isinstance(value, str) and value:
+                            slim[key] = value[:limit] + ("…" if len(value) > limit else "")
+                    slim["preview_omitted"] = True
+                    slim["preview_note"] = "上下文压缩：完整内容用 read_memory，看图用 inspect_asset。"
+                    obj["content"] = slim
+                objects.append(obj)
+            compacted = dict(payload)
+            compacted["objects"] = objects
+            compacted["_context_compaction_level"] = level + 1
+            compacted["_context_compaction_note"] = (
+                "上下文压缩说明：候选 handle/ref_token 与元数据保留，正文摘要被截短；"
+                "完整内容用 read_memory，看图用 inspect_asset。"
+            )
+            content = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
+            if content == message.content:
+                return None
+            result = list(messages)
+            result[index] = ChatMessage(
+                role=message.role,
+                content=content,
+                tool_call_id=message.tool_call_id,
+                tool_calls=message.tool_calls,
+            )
+            return result
+        if not isinstance(payload.get("preview"), list):
+            continue
         compacted = dict(payload)
         rows = []
         for original in payload["preview"]:
@@ -1463,7 +1574,14 @@ class RunTurn:
                 messages.append(ChatMessage(ChatRole.TOOL, text, tool_call_id=call.call_id))
 
             if terminal is not None:
-                answer = self._finish_with_final_answer(session, messages, terminal)
+                answer = self._finish_with_final_answer(
+                    session,
+                    messages,
+                    terminal,
+                    # 有工具调用的回复里，assistant content 就是模型写的回答正文。
+                    # final 参数漏了 answer 时直接用它，不走“无检索上下文重答”。
+                    fallback_answer=(reply.content or ""),
+                )
                 if answer is not None:
                     return answer
                 messages.append(ChatMessage(ChatRole.USER, session.pending_reminder))
@@ -1488,6 +1606,22 @@ class RunTurn:
                 )
                 messages.append(ChatMessage(ChatRole.USER, STALLED_NUDGE))
                 continue
+            if session.stalled_rounds >= STALLED_ROUNDS_HARD_STOP:
+                log.warning(
+                    "连续 %s 轮工具调用没有取得新证据，强制收尾", session.stalled_rounds
+                )
+                self._publish(
+                    session,
+                    state.emit(
+                        ProgressStage.RECOVERING,
+                        ProgressStatus.RUNNING,
+                        "连续多轮没有取得新证据，停止检索并收尾…",
+                        kind="guard",
+                        payload={"code": "stalled_hard_stop"},
+                    ),
+                )
+                state.finish(TerminationReason.ANSWERED_WITH_GAP)
+                return self._stop(session, TerminationReason.ANSWERED_WITH_GAP)
 
     def _inject_initial_search(
         self, session: _Session, messages: list[ChatMessage]
@@ -1570,7 +1704,12 @@ class RunTurn:
         return self._stop(session, TerminationReason.MODEL_ERROR, detail=detail, retry_final=False)
 
     def _finish_with_final_answer(
-        self, session: _Session, messages: Sequence[ChatMessage], call: ToolCall
+        self,
+        session: _Session,
+        messages: Sequence[ChatMessage],
+        call: ToolCall,
+        *,
+        fallback_answer: str = "",
     ) -> str | None:
         """终止动作：交付与作答**在同一步里**完成。
 
@@ -1621,23 +1760,86 @@ class RunTurn:
                     payload={"code": "bad_arguments"},
                 ),
             )
+            fallback = (fallback_answer or "").strip() or _answer_from_malformed_arguments(
+                call.arguments_json
+            )
+            if fallback:
+                session.last_answer = fallback
+                return self._finalize_answer(session, messages, fallback)
             session.pending_reminder = "final_answer 的参数不是合法 JSON，请重新调用一次。"
             return None
 
-        answer = str(arguments.get("answer") or "").strip()
+        answer = str(
+            arguments.get("answer")
+            or arguments.get("content")
+            or arguments.get("body")
+            or arguments.get("text")
+            or arguments.get("response")
+            or arguments.get("answer_text")
+            or arguments.get("reason")
+            or arguments.get("reply")
+            or ""
+        ).strip()
+        if not answer:
+            # doubao 等端点常把正文放在 assistant content，final_answer 只带 handles。
+            # 这段 content 是本轮模型在看完检索结果后亲手写的答案；另起一次不带检索
+            # 上下文的 recovery 再去问，只会得到一句与证据脱节的“无法确认”。
+            answer = (fallback_answer or "").strip()
         # 终止动作也算模型说过的答案——存下来，理由同 ``_converse`` 那一处。
         if answer:
             session.last_answer = answer
+        elif session.last_answer:
+            # 本轮已经有一版答案时，只有 handles 的 final 不能把正文清空。
+            answer = session.last_answer
+        if not answer and state.can_step():
+            # final 只给了 handles，也没在任何一轮写过正文：让它补写。
+            # 不能落进 _stop 的无上下文 recovery——那一问看不到检索结果，只会
+            # 凭空给一句「无法确认」，正是这道题判错的直接原因。
+            session.pending_reminder = (
+                "final_answer 缺少 answer 正文。请把给用户的回答写进 answer 参数，"
+                "保留刚才的 selected_object_handles 重新调用一次。"
+            )
+            self._publish(
+                session,
+                state.emit(
+                    ProgressStage.RECOVERING,
+                    ProgressStatus.RUNNING,
+                    "收尾回答缺少正文，再补一次…",
+                    kind="guard",
+                    payload={"code": "final_missing_answer"},
+                ),
+            )
+            return None
         raw_handles = arguments.get("selected_object_handles")
         if raw_handles is None:
             # 历史调用/旧回合数据兼容；新提示词只使用 selected_object_handles。
             raw_handles = arguments.get("selected_image_handles")
+        if raw_handles is None:
+            raw_handles = arguments.get("object_handles") or arguments.get("handles")
         handles = (
             [item for item in raw_handles if isinstance(item, str)] if isinstance(raw_handles, list) else []
         )
 
-        # 本轮只做图片记忆；文本引用不再要求先调用独立的 read_source_text。
+        # ``source_citations`` 必须真实校验：引用只认本轮实际返回/读取过的对象。
+        # 校验失败让模型改一次，不静默丢掉——声明了引用却没用，等于没有引用。
+        raw_citations = arguments.get("source_citations") or []
         citations: tuple[Attachment, ...] = ()
+        if raw_citations:
+            if not isinstance(raw_citations, list):
+                session.pending_reminder = "source_citations 必须是数组；请修正后重新调用 final_answer。"
+                return None
+            try:
+                citations = self._toolbox.cite_objects(
+                    raw_citations,
+                    scope_id=state.scope_id,
+                    allowed_result_set_ids=state.result_set_ids,
+                )
+            except ValueError as error:
+                session.pending_reminder = (
+                    f"source_citations 校验失败（{error}）。请只引用本轮实际返回过的 "
+                    "result_set_id+handle 或 ref_token；修正后重新调用 final_answer。"
+                )
+                return None
         outcome = self._toolbox.deliver(
             state.current_result_set_id or "",
             handles,
@@ -1647,7 +1849,9 @@ class RunTurn:
         # **交付整体替换，不是累加**（失败时也替换成空）。1.0 是
         # ``turn.selected_image_handles = ...``——最后那个 final 说了算；累加会让一次被
         # 门禁打回的答案留下的图，混进后来那次没选图的交付里。
-        session.delivered = DeliveredPhotos(items=(*outcome.attachments, *citations))
+        # ``source_citations`` 是引用归属，不是交付；把它当交付会抬高交付指标，
+        # 也会让「引用有效 = 图已给用户」这件错事在指标上成立。
+        session.delivered = DeliveredPhotos(items=outcome.attachments)
         if outcome.attachments:
             session.ledger.satisfy(EvidenceType.DELIVERED_PHOTO, call_id=call.call_id)
 
@@ -1661,6 +1865,8 @@ class RunTurn:
                 observation={
                     **outcome.observation,
                     "delivered_asset_ids": [item.asset_id for item in outcome.attachments],
+                    "delivered_event_ids": [item.event_id for item in outcome.attachments],
+                    "source_citations": [item.handle for item in citations],
                 },
                 model_visible=outcome.model_visible,
             )
@@ -1903,12 +2109,15 @@ class RunTurn:
         if outcome.ok:
             satisfied_types = TOOLS_BY_NAME[call.name].satisfies
             if call.name == "search_memories":
-                # Retrieval can satisfy spoken-content requirements only when the
-                # returned preview actually contains a transcript. Do not let a
-                # video candidate by itself stand in for audio evidence.
-                preview = outcome.model_visible.get("preview", ())
-                has_speech = isinstance(preview, (list, tuple)) and any(
-                    isinstance(row, Mapping) and row.get("speech_evidence") for row in preview
+                # 新对象契约给的是 ``objects``（旧的 ``preview`` 已不存在）。
+                # 只有真实带转写的对象才能满足 SPOKEN_CONTENT；事件成员本身的图片
+                # 不等于已交付图片，PHOTO_SET 的判定仍看结果里是否真有资产/事件对象。
+                objects = outcome.model_visible.get("objects", ())
+                has_speech = isinstance(objects, (list, tuple)) and any(
+                    isinstance(row, Mapping)
+                    and isinstance(row.get("content"), Mapping)
+                    and row["content"].get("speech_evidence")
+                    for row in objects
                 )
                 if not has_speech:
                     satisfied_types = tuple(
@@ -1916,19 +2125,21 @@ class RunTurn:
                         for evidence_type in satisfied_types
                         if evidence_type is not EvidenceType.SPOKEN_CONTENT
                     )
-                if (
-                    session.has_source_text
-                    and isinstance(preview, (list, tuple))
-                    and not any(
-                        isinstance(row, Mapping) and row.get("media_kind") in ("image", "video")
-                        for row in preview
-                    )
-                ):
+                if not isinstance(objects, (list, tuple)) or not objects:
                     satisfied_types = tuple(
                         evidence_type
                         for evidence_type in satisfied_types
                         if evidence_type is not EvidenceType.PHOTO_SET
                     )
+            if call.name == "read_memory" and not _read_returned_visible_text(
+                state.records[-1]
+            ):
+                # 没有 OCR 的读取（例如只读事件正文）不能算「读过图内文字」。
+                satisfied_types = tuple(
+                    evidence_type
+                    for evidence_type in satisfied_types
+                    if evidence_type is not EvidenceType.VISIBLE_TEXT
+                )
             for evidence_type in satisfied_types:
                 session.ledger.satisfy(evidence_type, call_id=call.call_id)
             self._tool_event(

@@ -55,6 +55,7 @@ class RetrieveMetadata:
         negated_media: Sequence[MediaType] = (),
         place: str = "",
         limit: int = METADATA_RECALL_LIMIT,
+        eligible_asset_ids: frozenset[str] | None = None,
     ) -> list[CandidateHit]:
         # Metadata 只在有正向结构化条件时才给召回信号。没有条件就返回空，
         # 否则一个纯语义查询会被「scope 内的每张图」当 anchor 污染。
@@ -75,6 +76,8 @@ class RetrieveMetadata:
             # 二次过滤：``list_by_scope`` 已经按 scope 筛过了，这里只是不让上游改动
             # 悄悄放过跨空间的候选。**但 None 时不能过滤**——那正是「全部相册」。
             if scope_id is not None and asset.scope_id != scope_id:
+                continue
+            if eligible_asset_ids is not None and asset.id not in eligible_asset_ids:
                 continue
             if allowed_media and asset.media_type not in allowed_media:
                 continue

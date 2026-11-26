@@ -176,17 +176,29 @@ class QdrantVectorIndex:
         limit: int,
         scope_id: str | None = None,
         model_name: str | None = None,
+        source_ids: frozenset[str] | None = None,
     ) -> Sequence[VectorHit]:
         if not vector or limit < 1:
+            return []
+        if source_ids is not None and not source_ids:
+            # 空资格是合法的「没有合格候选」，不要把它翻译成「不过滤」。
             return []
         client = self._get_client()
         from qdrant_client import models
 
-        query_filter = None
+        conditions = []
         if scope_id:
-            query_filter = models.Filter(
-                must=[models.FieldCondition(key="scope_id", match=models.MatchValue(value=scope_id))]
+            conditions.append(
+                models.FieldCondition(key="scope_id", match=models.MatchValue(value=scope_id))
             )
+        if source_ids is not None:
+            # 资格在索引侧过滤；空集合是一个合法的「没有合格候选」，不是「不过滤」。
+            conditions.append(
+                models.FieldCondition(
+                    key="source_id", match=models.MatchAny(any=sorted(source_ids))
+                )
+            )
+        query_filter = models.Filter(must=conditions) if conditions else None
 
         hits: list[VectorHit] = []
         for collection in self._collections_for(client, space, model_name, len(vector)):
@@ -203,9 +215,24 @@ class QdrantVectorIndex:
         hits.sort(key=lambda item: (-item.score, item.source_id))
         return hits[:limit]
 
-    def count(self, *, space: str, model_name: str | None = None) -> int:
+    def count(
+        self, *, space: str, model_name: str | None = None, scope_id: str | None = None
+    ) -> int:
         client = self._get_client()
         total = 0
+        if scope_id:
+            from qdrant_client import models
+
+            count_filter = models.Filter(
+                must=[models.FieldCondition(key="scope_id", match=models.MatchValue(value=scope_id))]
+            )
+            for collection in self._collections_for(client, space, model_name, None):
+                total += int(
+                    client.count(
+                        collection_name=collection, count_filter=count_filter, exact=True
+                    ).count
+                )
+            return total
         for collection in self._collections_for(client, space, model_name, None):
             info = client.get_collection(collection)
             total += int(info.points_count or 0)

@@ -37,6 +37,7 @@ class RetrieveLexical:
         facets: Sequence[str] = (),
         scope_id: str | None,
         limit: int,
+        eligible_asset_ids: frozenset[str] | None = None,
     ) -> list[CandidateHit]:
         """整串与每个切面各自独立匹配，再按 asset 合并。
 
@@ -54,7 +55,12 @@ class RetrieveLexical:
         # 单条 query 内被截断时，跨 query 合并后名次会变，过取一层留出余量。
         per_query_limit = max(limit, 1) * 4
         for surface in queries:
-            rows = self._index.search_fts(surface, scope_id=scope_id, limit=per_query_limit)
+            rows = self._index.search_fts(
+                surface,
+                scope_id=scope_id,
+                limit=per_query_limit,
+                eligible_asset_ids=eligible_asset_ids,
+            )
             token_hits = {asset_id: count for asset_id, count in rows}
             whole = surface
             scored = score_token_hits(

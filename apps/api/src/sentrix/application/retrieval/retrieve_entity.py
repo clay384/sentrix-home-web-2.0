@@ -51,6 +51,7 @@ class RetrieveEntity:
         people: Sequence[str],
         scope_id: str | None,
         limit: int,
+        eligible_asset_ids: frozenset[str] | None = None,
     ) -> list[CandidateHit]:
         """这些人出现过的 asset，按 id 升序取前 ``limit`` 个。
 
@@ -64,6 +65,8 @@ class RetrieveEntity:
         candidates: set[str] = set()
         for name in names:
             candidates |= self._assets_for_person(name, scope_id)
+        if eligible_asset_ids is not None:
+            candidates &= set(eligible_asset_ids)
         return [
             CandidateHit(
                 asset_id=asset_id,

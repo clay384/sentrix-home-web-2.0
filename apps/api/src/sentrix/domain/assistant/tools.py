@@ -66,14 +66,18 @@ SEARCH_MEMORIES = ToolSpec(
         "granularity=asset 返回单张照片/关键帧及其观察字段。"
         "query 是内容词或自然语言描述；纯结构化筛选时可以为空，但 query 与全部条件都空会被拒绝。"
         "filters.time 用自然语言（如 2023年7月、去年夏天），由后端按本回合的当前日期解释；"
+        "time_range/start_date/end_date 接受 ISO 日期或区间，end 日期包含当天，不做月/年粗化；"
+        "非法、反向或无法解析的时间会明确 invalid，不会撤掉过滤继续查。"
         "filters.place 是真实拍摄地/行政区，filters.scene 是画面场景，两者不能互相顶替。"
         "filters.person_names 只解析已确认人物姓名，同名歧义会报错而不是任选一个；"
         "person_ids 用于查出现记录，未确认候选仍按 candidate 口径返回，不报成已确认本人。"
-        "match=exact 只做指定字段的字面子串匹配；请求尚未接入的模态或字段组合会明确返回 "
-        "unsupported，而不是返回空结果。condition_scope=same_asset 要求同一条资产满足条件，"
+        "match=exact 做指定字段的规范化字面子串匹配（事件不会改走语义向量）；未知字段/来源、"
+        "semantic+字段隔离会明确 unsupported。condition_scope=same_asset 要求同一条资产/成员满足条件，"
         "event_members 允许同事件不同成员分别满足；same_segment 本轮不支持。"
-        "返回对象自带完整字段、命中依据、版本、来源与跨层引用；结果集句柄只在本次结果集内有效。"
-        "候选池耗尽的 has_more=false 不证明全库没有其他内容；精确总数用 query_memory_facts。"
+        "返回对象自带的是**有界预览**、命中依据、版本、来源与跨层引用；完整 OCR/正文/成员用 read_memory。objects[*].ref_token 是"
+        "不可歧义引用（result_set_id:handle）；裸 handle 只在本回合唯一时可用。事件成员保留"
+        "可直接 read/inspect/交付的 ref。候选池耗尽的 has_more=false 不证明全库没有其他内容；"
+        "精确总数用 query_memory_facts。"
     ),
     parameters=_object_schema(
         {
@@ -91,7 +95,10 @@ SEARCH_MEMORIES = ToolSpec(
             "content_sources": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "限定描述/OCR/结构化元数据等来源类别。",
+                "description": (
+                    "限定真实来源类别：caption / short_caption / detail_caption / ocr / tags / "
+                    "entities / metadata / person_occurrence。未知来源会明确 unsupported。"
+                ),
             },
             "match": {
                 "type": "string",
@@ -100,7 +107,7 @@ SEARCH_MEMORIES = ToolSpec(
             },
             "filters": _object_schema(
                 {
-                    "time": {"type": "string", "description": "时间说法，例如 2023年7月。相对时间原样填写。"},
+                    "time": {"type": "string", "description": "时间说法，例如 2023年7月、去年夏天；相对时间原样填写。"},
                     "time_role": {
                         "type": "string",
                         "enum": ["capture", "occurrence"],
@@ -127,16 +134,33 @@ SEARCH_MEMORIES = ToolSpec(
                     },
                     "fields": {
                         "type": "array",
-                        "items": {"type": "string"},
-                        "description": "限定检索字段；无法执行的字面组合会返回 unsupported。",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "caption", "short_caption", "detail_caption", "ocr", "tags",
+                                "entities", "source_text", "place", "activity", "object",
+                                "clothing", "person",
+                            ],
+                        },
+                        "description": "exact 要匹配的真实字段；未知字段或 semantic+字段隔离会返回 unsupported。",
                     },
                 },
                 [],
             ),
+            "time_range": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                },
+                "description": "结构化 ISO 起止；与 filters.time 同时给出且不一致会被拒绝。",
+            },
+            "start_date": {"type": "string", "description": "ISO 日期起点（可与 filters.time 二选一）。"},
+            "end_date": {"type": "string", "description": "ISO 日期终点；无时刻时包含当天。"},
             "condition_scope": {
                 "type": "string",
                 "enum": ["same_asset", "event_members", "same_segment"],
-                "description": "条件满足范围；same_segment 本轮明确不支持。",
+                "description": "same_asset 要求同一条资产/成员支持全部条件；event_members 允许不同成员分别支持；same_segment 本轮明确不支持。",
             },
             "limit": {
                 "type": "integer",
@@ -163,13 +187,22 @@ READ_MEMORY = ToolSpec(
         "成员与人物投影；object_kind=asset 返回有效观察的描述/OCR/标签/实体、人物出现、时地与"
         "关联事件引用。relation=self 只读自身，events 读资产关联事件，assets 读事件成员资产。"
         "fields 可限定返回字段；limit/continuation 用于成员或关联对象较多的集合。"
+        "relation=assets 返回的成员 ref/object_id 可直接交给 inspect_asset 或 final 交付。"
         "发布快照过期时会返回 stale_reason 与仍有效的当前字段，旧摘要不作为当前事实。"
-        "search_memories 已经返回的字段可以直接引用，不需要为了“取证”再读一次。"
+        "search_memories 的 content 是有界预览；需要完整 OCR/正文/成员/关联时用 read_memory，不要拿预览当成全文。"
+        "object_kind 可省略：给 handle 或 ID 时会按真实引用/前缀推断。"
     ),
     parameters=_object_schema(
         {
-            "object_kind": {"type": "string", "enum": ["asset", "event"], "description": "引用对象类型。"},
-            "handle": {"type": "string", "description": "本回合结果集中的 handle，例如 photo_3 或 event_2。"},
+            "object_kind": {"type": "string", "enum": ["asset", "event"], "description": "引用对象类型；可省略，由 handle/ID 推断。"},
+            "handle": {
+                "type": "string",
+                "description": "本回合结果集句柄或 ref_token，例如 photo_3、rs_xxx:photo_3；也可给已返回的 object_id。",
+            },
+            "ref_token": {
+                "type": "string",
+                "description": "result_set_id:handle 形式的不可歧义引用；与 handle 等价，二选一。",
+            },
             "object_id": {"type": "string", "description": "已知对象 ID；与 handle 二选一。"},
             "relation": {
                 "type": "string",
@@ -180,10 +213,17 @@ READ_MEMORY = ToolSpec(
             "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "关联对象本页数量。"},
             "continuation": {"type": "string", "description": "续页令牌。"},
         },
-        ["object_kind"],
+        [],
     ),
-    satisfies=(EvidenceType.PHOTO_SET, EvidenceType.SOURCE_TEXT, EvidenceType.PHOTO_IDENTITY),
-    required=("object_kind",),
+    satisfies=(
+        EvidenceType.PHOTO_SET,
+        EvidenceType.SOURCE_TEXT,
+        EvidenceType.PHOTO_IDENTITY,
+        # 旧 read_photo_text 已并入 read_memory：它原本就是 visible_text 的提供者。
+        # 资产读取返回同一份权威 OCR；但只有真的返回了 OCR 才算（run_turn 里收紧）。
+        EvidenceType.VISIBLE_TEXT,
+    ),
+    required=(),
     free_description="按引用读取事件/资产完整字段，或读取它们的关联事件与成员。",
 )
 
@@ -265,18 +305,26 @@ INSPECT_ASSET = ToolSpec(
         "对已取得的资产（当前为图片）按具体问题临时查看。handle 用本回合结果集，object_id 可直指"
         "已取得的资产；单图默认，长边上限 1280。这是一次显式查看：不自动分块、不自动多图、"
         "不多轮放大。结果只记为本轮工具观察，不写回观察/实体/事件，也不确认姓名或触发重建。"
-        "普通字段读取不需要它；search/read_memory 已返回的描述、OCR、标签直接引用即可。"
+        "search/read_memory 的 OCR/描述是已存字段，且 search 预览有截断；需要完整文字或看图确认细节时用 inspect_asset。"
+        "question 可省略；省略时默认读取图中可见文字、菜单、招牌与关键细节，但必须给 handle 或 object_id。"
     ),
     parameters=_object_schema(
         {
             "question": {"type": "string", "description": "要从这张图确认的具体问题。"},
-            "handle": {"type": "string", "description": "本回合结果集中的资产 handle。"},
+            "handle": {
+                "type": "string",
+                "description": "本回合结果集中的资产 handle/ref_token，或 read_memory 返回的成员 object_id。",
+            },
+            "ref_token": {
+                "type": "string",
+                "description": "result_set_id:handle 形式的不可歧义引用；与 handle 等价，二选一。",
+            },
             "object_id": {"type": "string", "description": "已取得的资产 ID；与 handle 二选一。"},
         },
-        ["question"],
+        [],
     ),
     satisfies=(EvidenceType.VISUAL_OBSERVATION, EvidenceType.VISIBLE_TEXT),
-    required=("question",),
+    required=(),
     cost_class=CostClass.EXPENSIVE,
     free_description="对单张资产按具体问题临时查看；结果不写回长期记忆。",
 )
@@ -305,17 +353,23 @@ FINAL_ANSWER = ToolSpec(
             "source_citations": {
                 "type": "array",
                 "maxItems": 50,
-                "description": "引用本轮实际返回过的对象：result_set_id + handle。",
+                "description": "引用本轮实际返回/读取过的对象：result_set_id + handle，或 ref_token/object_id。",
                 "items": _object_schema(
-                    {"result_set_id": {"type": "string"}, "handle": {"type": "string"}},
-                    ["result_set_id", "handle"],
+                    {
+                        "result_set_id": {"type": "string"},
+                        "handle": {"type": "string"},
+                        "ref_token": {"type": "string"},
+                        "object_id": {"type": "string"},
+                    },
+                    [],
                 ),
             },
             "selected_object_handles": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    f"本回合结果集中要交付的对象 handle（资产或事件），最多 {MAX_DELIVERED_OBJECTS} 个；"
+                    f"本回合结果集中要交付的对象 handle/ref_token（资产或事件），"
+                    f"或 read_memory 返回的成员 object_id，最多 {MAX_DELIVERED_OBJECTS} 个；"
                     "不交付填空数组。"
                 ),
                 "maxItems": MAX_DELIVERED_OBJECTS,

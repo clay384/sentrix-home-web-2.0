@@ -48,6 +48,9 @@ CHANNEL = "text_ann"
 SPACES = (scheme.SEMANTIC_SPACE, scheme.EPISODIC_SPACE)
 # 与视觉通道同一个过取倍数：多取一些再让融合层裁。
 OVERSAMPLE_FACTOR = 4
+# 按资产资格过滤文本向量时要先扫够。文本向量是 observation 级，端口无法下推资产集合；
+# 这个上限与 metadata 的「一次扫完」同口径，不是有语义的配额。
+ELIGIBLE_SCAN_LIMIT = 10_000
 # 交付时上报的来源标识。``sqlite_exact`` 与 ``retrieve_visual`` 的降级档同名，
 # 因为那确实是同一件事：权威存储上的精确检索。
 BACKEND_EXACT = "sqlite_exact"
@@ -59,6 +62,9 @@ class TextSearchRequest:
     # None = 跨全部相册，理由同 `EvidenceRequest.scope_id`。
     scope_id: str | None = None
     limit: int = 20
+    #: 硬条件算出的资产资格。文本向量的 ``source_id`` 是 observation_id，不能直接
+    #: 当资产集合下推；提供时必须先扫够候选再按 ``metadata.asset_id`` 过滤。
+    eligible_asset_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +117,11 @@ class RetrieveTextAnn:
 
         limit = max(1, request.limit)
         fetch = max(limit * OVERSAMPLE_FACTOR, limit)
-        candidates = self._recall(request.scope_id, query, fetch)
+        if request.eligible_asset_ids is not None:
+            # 资格以资产为单位，而向量的 source_id 是 observation；先取足够多的候选
+            # 再做资产映射过滤，避免「先 top-k 再筛」把合格候选挤掉。
+            fetch = max(fetch, ELIGIBLE_SCAN_LIMIT)
+        candidates = self._recall(request.scope_id, query, fetch, request.eligible_asset_ids)
         authoritative = self._vectors.count(space=scheme.SEMANTIC_SPACE, model_name=self._embedder.model_id)
         # 文本通道写**两个** space，所以两个都要看：只查 semantic 的话，episodic 侧
         # 单独漂移会漏过去。
@@ -155,7 +165,13 @@ class RetrieveTextAnn:
 
     # ---- 召回 ----------------------------------------------------------------
 
-    def _recall(self, scope_id: str | None, query: Sequence[float], fetch: int) -> list[tuple[str, float]]:
+    def _recall(
+        self,
+        scope_id: str | None,
+        query: Sequence[float],
+        fetch: int,
+        eligible_asset_ids: frozenset[str] | None = None,
+    ) -> list[tuple[str, float]]:
         """两个空间各查一次，按 ``asset_id`` 取最大相似度，降序返回。
 
         **按 asset 聚合是 1.0 的行为**（``text_ann.py:110-113``）。不聚合的话，
@@ -180,6 +196,8 @@ class RetrieveTextAnn:
                 asset_id = self._asset_of(hit)
                 if asset_id is None:
                     unmapped += 1
+                    continue
+                if eligible_asset_ids is not None and asset_id not in eligible_asset_ids:
                     continue
                 if asset_id not in best or hit.score > best[asset_id]:
                     best[asset_id] = hit.score

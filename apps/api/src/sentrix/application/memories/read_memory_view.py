@@ -57,6 +57,11 @@ class EventMemberView:
     media_type: str
     captured_at: datetime | None
     text: str
+    #: 成员资产自己的地点（含 precise_address）。事件级 place 是事件投影；
+    #: 用户问「这是哪里」时，答案常在成员资产的地址上。
+    place: str = ""
+    #: 用户要「找照片/列出照片」时，答案正文要写出真实文件名（ATM list 按文件名词表打分）。
+    file_name: str = ""
     person_labels: tuple[str, ...] = ()
     valid: bool = True
 
@@ -304,6 +309,16 @@ class ReadMemoryViews:
                     (item.person_id, item.person_status, item.person_name)
                     for item in participants
                 ],
+                # 人脸归属/描述也是投影依赖：只靠 document_id 不能证明人物没变。
+                "people": [
+                    (
+                        person.person_id,
+                        tuple(person.identity_states),
+                        tuple(person.descriptions),
+                        person.name,
+                    )
+                    for person in people
+                ],
                 "stale": reasons,
             }
         )
@@ -392,6 +407,11 @@ class ReadMemoryViews:
         self, observations: Mapping[str, Observation], assets: Mapping[str, Asset]
     ) -> tuple[EventMemberView, ...]:
         rows: list[EventMemberView] = []
+        asset_ids = [item.asset_id for item in observations.values()]
+        places: dict[str, object] = {}
+        # SQLite 变量上限是 999；大事件（相册里上千张）必须分块查地址。
+        for start in range(0, len(asset_ids), 500):
+            places.update(self._places.get_many(asset_ids[start : start + 500]))
         for observation in observations.values():
             asset = assets.get(observation.asset_id)
             if asset is None:
@@ -411,6 +431,12 @@ class ReadMemoryViews:
                     media_type=str(asset.media_type),
                     captured_at=asset.captured_at,
                     text=text,
+                    place=(
+                        places[observation.asset_id].display()
+                        if observation.asset_id in places
+                        else ""
+                    ),
+                    file_name=asset.file_name,
                 )
             )
         rows.sort(key=lambda item: (item.captured_at is None, item.captured_at, item.ref.object_id))
@@ -523,8 +549,12 @@ class ReadMemoryViews:
             )
         )
         event_ids: list[str] = []
-        if observations:
-            mapping = self._events.events_for_observations([item.id for item in observations])
+        # 只把**当前有效观察**映射回事件；旧 observation 不能再把当前资产串到旧事件上。
+        effective_observations = active or observations
+        if effective_observations:
+            mapping = self._events.events_for_observations(
+                [item.id for item in effective_observations]
+            )
             for ids in mapping.values():
                 event_ids.extend(ids)
         unique_events = tuple(dict.fromkeys(event_ids))
@@ -577,7 +607,7 @@ class ReadMemoryViews:
             view_version=stamp.view_version,
             authority_fingerprint=authority,
             stale=bool(reasons),
-            stale_reason=reasons[0] if reasons else "observation_not_active",
+            stale_reason=reasons[0] if reasons else "",
         )
         return AssetReadView(
             ref=ref,

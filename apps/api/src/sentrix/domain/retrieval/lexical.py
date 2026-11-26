@@ -38,10 +38,14 @@ FIELD_SOURCES: tuple[tuple[str, str], ...] = (
     ("place", "place"),
     ("activity", "activity"),
     ("caption", "caption"),
+    ("short_caption", "short_caption"),
+    ("detail_caption", "detail_caption"),
     ("source_text", "source_text"),
     ("object", "objects"),
     ("clothing", "clothing"),
     ("ocr", "ocr_text"),
+    ("tags", "tags"),
+    ("entities", "entities"),
     ("person_bridge", "people"),
 )
 

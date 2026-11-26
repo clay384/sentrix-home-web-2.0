@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 from sentrix.domain.media.capture_time import within_time_bounds
@@ -88,13 +89,19 @@ TRUSTED_SOURCE_TYPES = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class Condition:
-    """一条结构化约束。``key`` 是它在结果里的编号（1.0 ``constraint.key``）。"""
+    """一条结构化约束。``key`` 是它在结果里的编号（1.0 ``constraint.key``）。
+
+    ``bounds`` 是调用方**已经编译好**的时间区间。有它时 ``_time`` 不再自行解析——
+    召回资格与后置判定必须消费同一份结果，否则 ``2024-04-22 至 2024-04-30`` 会在
+    两条路径上被解释成不同的区间。
+    """
 
     dimension: str
     value: str
     strictness: Strictness = Strictness.HARD
     negated: bool = False
     key: str = ""
+    bounds: tuple[datetime, datetime] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +186,7 @@ def excludes(condition: Condition, evidence: Evidence) -> bool:
 
 
 def _time(condition: Condition, asset: Asset, observation: Observation) -> Evidence:
-    bounds = parse_time_expression(condition.value)
+    bounds = condition.bounds or parse_time_expression(condition.value)
     if bounds is None:
         # **认不出来不是「不满足」。** 返回 CONTRADICTED 会在 HARD 档下把所有候选
         # 一次删光，而用户看到的是「没找到照片」——一次解析失败伪装成了一次空结果。

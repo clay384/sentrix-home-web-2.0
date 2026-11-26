@@ -1,19 +1,18 @@
 """检索/读取/临时查看三个工具的 handler。
 
-从执行器搬出来的原因只有一个：这三种能力需要 result_set、读取视图和模型端口，
-放在 1500 行的总执行器里会让「改一个检索参数」牵动全部交付逻辑。
-
 约束：
-- search 只返回真实对象，不把 event_id 塞进 asset_id。
-- read 只按引用读，不重做语义检索。
+- search 只返回真实对象；事件成员保留真实资产/观察引用，不删掉又不补替代引用。
+- read 只按引用读，不重做语义检索；展开出来的成员可直接交给 inspect/final。
 - inspect 是显式临时查看：单图、只记本轮、不写回长期记忆、不确认姓名。
+- 引用解析只认本回合注册的结果集/引用；不再跨回合猜最近 5 个 scope 结果集。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 
 from sentrix.application.assistant.read_memory import ReadMemory, ReadMemoryRequest
@@ -37,21 +36,118 @@ from sentrix.domain.retrieval.memory_search import (
 
 log = logging.getLogger("sentrix.assistant.tool_reads")
 
+_TOP_LEVEL_KEYS = {
+    "query",
+    "granularity",
+    "modalities",
+    "content_sources",
+    "match",
+    "filters",
+    "condition_scope",
+    "limit",
+    "continuation",
+    # 结构化时间入口；统一交给编译器，不再按粒度粗化。
+    "time_range",
+    "date_range",
+    "start_date",
+    "end_date",
+    "start_time",
+    "end_time",
+}
+_FILTER_KEYS = {
+    "time",
+    "time_role",
+    "time_strict",
+    "place",
+    "place_strict",
+    "scene",
+    "person_ids",
+    "person_names",
+    "media_types",
+    "fields",
+}
 
-def _str_list(value: object) -> tuple[str, ...]:
+
+def _str_list(value: object, name: str) -> tuple[str, ...]:
+    if value is None or value == "":
+        return ()
     if isinstance(value, str):
-        return (value,) if value.strip() else ()
+        return (value.strip(),) if value.strip() else ()
     if isinstance(value, (list, tuple)):
-        return tuple(str(item) for item in value if str(item).strip())
-    return ()
+        if any(not isinstance(item, (str, int, float)) for item in value):
+            raise ValueError(f"{name} 必须是字符串数组")
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    raise ValueError(f"{name} 必须是字符串或字符串数组")
 
 
-def _bool(value: object, default: bool) -> bool:
-    if isinstance(value, bool):
-        return value
+def _bool(value: object, default: bool, name: str) -> bool:
     if value is None:
         return default
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
+        return value.strip().lower() == "true"
+    raise ValueError(f"{name} 必须是布尔值")
+
+
+def _first_str(value: object) -> str:
+    """模型偶尔把单值写成数组（object_handles / asset_ids）；取第一个作为引用。"""
+    if isinstance(value, (list, tuple)):
+        return str(value[0]).strip() if value else ""
+    return str(value or "").strip()
+
+
+_RELATION_ALIASES = {
+    "asset": "self",
+    "event": "self",
+    "itself": "self",
+    "related_assets": "assets",
+    "member_assets": "assets",
+    "members": "assets",
+    "related_events": "events",
+    "member_events": "events",
+}
+
+
+def _relation_alias(value: str) -> str:
+    """模型常把 relation 写成对象类型或自然语言；只做等价归一，不猜新语义。"""
+    text = value.strip().lower()
+    return _RELATION_ALIASES.get(text, text or "self")
+
+
+def _limit(value: object, default: int = 20) -> int:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError("limit 必须是整数")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    raise ValueError("limit 必须是整数")
+
+
+def _range_payload(arguments: Mapping[str, object]) -> tuple[str, str]:
+    """``time_range`` / ``start_date`` 等 → ``(time_start, time_end)``。
+
+    这里**只传递原始端点**，不做「同月扩月、同年扩年」的粗化——粗化会改变用户
+    明确给出的区间，而结果看起来仍然正常。
+    """
+    raw = arguments.get("time_range") or arguments.get("date_range")
+    start = _first_str(arguments.get("start_date") or arguments.get("start_time"))
+    end = _first_str(arguments.get("end_date") or arguments.get("end_time"))
+    if isinstance(raw, Mapping):
+        start = start or _first_str(raw.get("start") or raw.get("from") or raw.get("begin"))
+        end = end or _first_str(raw.get("end") or raw.get("to"))
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        start = start or _first_str(raw[0])
+        end = end or _first_str(raw[1])
+    elif isinstance(raw, str) and raw.strip():
+        # 字符串区间（``a 至 b`` / ``a/b``）由时间编译器拆，不在这里猜。
+        if not start and not end:
+            return raw.strip(), ""
+        start = start or raw.strip()
+    return start, end
 
 
 class MemoryReadTools:
@@ -73,8 +169,11 @@ class MemoryReadTools:
         self._observations = observations
         self._result_sets = result_sets
         self._inspector = photo_inspector
-        # 本回合 search 产生的句柄索引；只在当前 toolbox 实例内有效。
+        # 本回合的引用登记。短句柄只在本回合唯一时保留；重名直接标歧义。
         self._handles: dict[str, MemoryObjectRef] = {}
+        self._ambiguous: set[str] = set()
+        self._refs: dict[str, MemoryObjectRef] = {}
+        self._turn_result_sets: set[str] = set()
 
     # ---- search ---------------------------------------------------------
 
@@ -85,9 +184,36 @@ class MemoryReadTools:
             return failure("invalid_search_request", str(error))
         result = self._search.execute(request, scope_id=scope_id, graph_enabled=False)
         if result.unsupported:
-            return failure(
-                "unsupported_filter",
-                "这些条件本轮无法执行：" + "、".join(result.unsupported) + "。请改用支持的字段或粒度。",
+            return ToolOutcome(
+                observation={
+                    "failure_reason": "unsupported_filter",
+                    "unsupported": list(result.unsupported),
+                    "normalized_request": request.normalized(),
+                },
+                model_visible={
+                    "error": "unsupported_filter",
+                    "message": (
+                        "这些条件本轮无法执行："
+                        + "、".join(result.unsupported)
+                        + "。请改用支持的字段/来源，或使用 match=exact 指定真实字段。"
+                    ),
+                    "unsupported": list(result.unsupported),
+                },
+                failure_reason="unsupported_filter",
+            )
+        if result.coverage.get("invalid_request"):
+            reason = str(result.coverage.get("invalid_reason") or "invalid_request")
+            return ToolOutcome(
+                observation={
+                    "failure_reason": reason,
+                    "normalized_request": request.normalized(),
+                    "coverage": dict(result.coverage),
+                },
+                model_visible={
+                    "error": reason,
+                    "message": f"这次请求的过滤条件无效（{reason}），检索没有执行；请修正时间/媒体等条件后重试。",
+                },
+                failure_reason=reason,
             )
         result_set = self._persist(result, scope_id=scope_id, now=now)
         visible = self._visible(result, result_set)
@@ -108,16 +234,23 @@ class MemoryReadTools:
                 "returned_event_ids": [
                     hit.ref.object_id for hit in result.hits if hit.ref.is_event
                 ],
+                # 事件命中的成员是「已展示」而非「已交付」；评测分层读这两组。
+                "member_asset_ids": sorted(
+                    {
+                        related.object_id
+                        for hit in result.hits
+                        if hit.ref.is_event
+                        for related in hit.related
+                        if not related.is_event
+                    }
+                ),
                 "objects": [
                     {
                         **self._ref_payload(hit),
                         "handle": entry.handle,
-                        "title": str(
-                            hit.content.get("title") or hit.content.get("file_name") or ""
-                        ),
-                        "summary": str(
-                            hit.content.get("short_summary") or ""
-                        ),
+                        "ref_token": f"{result_set.id}:{entry.handle}",
+                        "title": str(hit.content.get("title") or hit.content.get("file_name") or ""),
+                        "summary": str(hit.content.get("short_summary") or ""),
                     }
                     for entry, hit in zip(result_set.entries, result.hits, strict=False)
                 ],
@@ -127,39 +260,68 @@ class MemoryReadTools:
                 "candidate_count": result.candidate_count,
                 "returned": result.returned,
                 "has_more": result.has_more,
-                "continuation": dict(result.continuation),
+                "continuation": result.continuation,
             },
             model_visible=visible,
         )
 
     def _request(self, arguments: Mapping[str, object], *, now: datetime) -> SearchRequest:
-        filters_payload = arguments.get("filters") or {}
-        if not isinstance(filters_payload, Mapping):
-            filters_payload = {}
+        unknown = sorted(set(arguments) - _TOP_LEVEL_KEYS - _FILTER_KEYS - {"filters"})
+        if unknown:
+            raise ValueError("unknown_request_keys:" + ",".join(unknown))
+        raw_filters = arguments.get("filters") or {}
+        if not isinstance(raw_filters, Mapping):
+            raise ValueError("filters 必须是对象")
+        unknown_filters = sorted(set(raw_filters) - _FILTER_KEYS)
+        if unknown_filters:
+            raise ValueError("unknown_filter_keys:" + ",".join(unknown_filters))
+        filters_payload = dict(raw_filters)
+        # 模型常把筛选条件平铺在顶层；同义字段归一到 filters 再校验。
+        for key in _FILTER_KEYS:
+            if key not in filters_payload and key in arguments:
+                filters_payload[key] = arguments[key]
+
+        time_start, time_end = _range_payload(arguments)
+        if time_start:
+            filters_payload["time_start"] = time_start
+        if time_end:
+            filters_payload["time_end"] = time_end
+
         filters = SearchFilters(
-            time=str(filters_payload.get("time") or ""),
-            time_role=str(filters_payload.get("time_role") or "capture"),
-            time_strict=_bool(filters_payload.get("time_strict"), True),
-            place=str(filters_payload.get("place") or ""),
-            place_strict=_bool(filters_payload.get("place_strict"), True),
-            scene=str(filters_payload.get("scene") or ""),
-            person_ids=_str_list(filters_payload.get("person_ids")),
-            person_names=_str_list(filters_payload.get("person_names")),
-            media_types=_str_list(filters_payload.get("media_types")),
-            fields=_str_list(filters_payload.get("fields")),
+            time=str(filters_payload.get("time") or "").strip(),
+            time_start=str(filters_payload.get("time_start") or "").strip(),
+            time_end=str(filters_payload.get("time_end") or "").strip(),
+            time_role=str(filters_payload.get("time_role") or "capture").strip(),
+            time_strict=_bool(filters_payload.get("time_strict"), True, "filters.time_strict"),
+            place=str(filters_payload.get("place") or "").strip(),
+            place_strict=_bool(filters_payload.get("place_strict"), True, "filters.place_strict"),
+            scene=str(filters_payload.get("scene") or "").strip(),
+            person_ids=_str_list(filters_payload.get("person_ids"), "filters.person_ids"),
+            person_names=_str_list(filters_payload.get("person_names"), "filters.person_names"),
+            media_types=_str_list(filters_payload.get("media_types"), "filters.media_types"),
+            fields=_str_list(filters_payload.get("fields"), "filters.fields"),
         )
+        try:
+            granularity = SearchGranularity(str(arguments.get("granularity") or "event"))
+            match = MatchMode(str(arguments.get("match") or "semantic"))
+            scope = ConditionScope(str(arguments.get("condition_scope") or "same_asset"))
+        except ValueError as error:
+            raise ValueError(f"unknown_enum_value:{error}") from error
+        # 服务器/运行时用的 UTC 不是用户声明的查询时区。把 now.tzinfo 注入请求会让
+        # 无时区的日历查询变成绝对时刻，而媒体 captured_at 多为当地墙上时间——那会把
+        # 所有候选判成 unknown 后按硬条件删光。只有请求本身带 timezone 才按绝对边界。
         return SearchRequest(
             query=str(arguments.get("query") or "").strip(),
-            granularity=SearchGranularity(str(arguments.get("granularity") or "event")),
-            modalities=_str_list(arguments.get("modalities")),
-            content_sources=_str_list(arguments.get("content_sources")),
-            match=MatchMode(str(arguments.get("match") or "semantic")),
+            granularity=granularity,
+            modalities=_str_list(arguments.get("modalities"), "modalities"),
+            content_sources=_str_list(arguments.get("content_sources"), "content_sources"),
+            match=match,
             filters=filters,
-            condition_scope=ConditionScope(str(arguments.get("condition_scope") or "same_asset")),
-            limit=int(arguments.get("limit") or 20),
-            continuation=str(arguments.get("continuation") or ""),
+            condition_scope=scope,
+            limit=_limit(arguments.get("limit")),
+            continuation=str(arguments.get("continuation") or "").strip(),
             as_of_date=now.date().isoformat(),
-            timezone=str(now.tzinfo or ""),
+            timezone="",
         )
 
     def _persist(self, result: SearchResult, *, scope_id: str, now: datetime) -> ResultSet:
@@ -170,7 +332,7 @@ class MemoryReadTools:
             entry = ResultSetEntry(
                 handle=handle,
                 asset_id="" if event else hit.ref.object_id,
-                evidence_class=str(hit.content.get("evidence_class") or ""),
+                evidence_class=str(hit.channels.get("evidence_class") or ""),
                 object_kind=hit.ref.object_kind.value,
                 object_id=hit.ref.object_id,
                 document_id=hit.ref.document_id,
@@ -181,7 +343,9 @@ class MemoryReadTools:
                 stale_reason=hit.ref.stale_reason,
             )
             entries.append(entry)
-            self._handles[handle] = hit.ref
+            self._register(handle, hit.ref, result_set_id=None)
+            for related in hit.related:
+                self._register(related.object_id, related, result_set_id=None)
         result_set = ResultSet(
             id=f"rs_{uuid.uuid4().hex[:12]}",
             scope_id=scope_id,
@@ -192,10 +356,112 @@ class MemoryReadTools:
             entries=tuple(entries),
             query_spec=result.request.normalized(),
             coverage=dict(result.coverage),
-            continuation=dict(result.continuation),
+            continuation={"token": result.continuation},
         )
         self._result_sets.add(result_set)
+        self._turn_result_sets.add(result_set.id)
+        for entry, hit in zip(entries, result.hits, strict=False):
+            self._register(entry.handle, hit.ref, result_set_id=result_set.id)
         return result_set
+
+    def _register(
+        self, token: str, ref: MemoryObjectRef, *, result_set_id: str | None
+    ) -> None:
+        if not token:
+            return
+        self._refs.setdefault(ref.object_id, ref)
+        if result_set_id is not None:
+            self._handles[f"{result_set_id}:{token}"] = ref
+        existing = self._handles.get(token)
+        if token in self._ambiguous:
+            return
+        if existing is None:
+            self._handles[token] = ref
+        elif existing.key() != ref.key():
+            # 同名短句柄指向不同对象：不能任选一个，后续解析必须报歧义。
+            self._ambiguous.add(token)
+            self._handles.pop(token, None)
+
+    #: 搜索预览不把整份事件正文/全部成员塞进首次上下文；完整内容由 read_memory 返回。
+    _EVENT_PREVIEW_LIST = 4
+    _EVENT_PREVIEW_TEXT = 300
+    _ASSET_PREVIEW_LIST = 12
+    _ASSET_PREVIEW_TEXT = 1600
+
+    @classmethod
+    def _preview_content(cls, hit: SearchHit) -> Mapping[str, object]:
+        is_event = hit.ref.is_event
+        text_limit = cls._EVENT_PREVIEW_TEXT if is_event else cls._ASSET_PREVIEW_TEXT
+        list_limit = cls._EVENT_PREVIEW_LIST if is_event else cls._ASSET_PREVIEW_LIST
+        content = dict(hit.content)
+        for key in (
+            "summary",
+            "short_summary",
+            "detail_caption",
+            "short_caption",
+            "caption",
+            "ocr_text",
+            "text",
+        ):
+            value = content.get(key)
+            if isinstance(value, str) and len(value) > text_limit:
+                content[key] = value[:text_limit] + "…"
+        for key in ("members", "content_items", "people", "tags", "entities"):
+            value = content.get(key)
+            if not isinstance(value, list):
+                continue
+            if len(value) > list_limit:
+                content[key] = value[:list_limit]
+                content[key + "_truncated"] = True
+            else:
+                content[key] = list(value)
+        for key in ("members", "content_items"):
+            items = content.get(key)
+            if not isinstance(items, list):
+                continue
+            trimmed = []
+            for item in items:
+                if isinstance(item, dict):
+                    item = dict(item)
+                    for text_key in ("text", "summary", "content", "ocr_text", "detail"):
+                        value = item.get(text_key)
+                        if isinstance(value, str) and len(value) > text_limit:
+                            item[text_key] = value[:text_limit] + "…"
+                trimmed.append(item)
+            content[key] = trimmed
+        content["preview"] = True
+        return content
+
+    _PREVIEW_TOTAL_CHARS = 32000
+
+    @classmethod
+    def _cap_total_preview(cls, objects: list[dict[str, object]]) -> list[dict[str, object]]:
+        total = 0
+        for obj in objects:
+            size = len(json.dumps(obj, ensure_ascii=False))
+            if total and total + size > cls._PREVIEW_TOTAL_CHARS:
+                content = obj.get("content")
+                if isinstance(content, Mapping):
+                    slim: dict[str, object] = {}
+                    for key in (
+                        "title",
+                        "event_type",
+                        "summary",
+                        "short_summary",
+                        "ocr_text",
+                        "captured_at",
+                    ):
+                        value = content.get(key)
+                        if isinstance(value, str) and value:
+                            slim[key] = value[:160] + ("…" if len(value) > 160 else "")
+                    slim["preview_omitted"] = True
+                    slim["preview_note"] = (
+                        "本条超出单次检索预览预算；完整内容用 read_memory，看图用 inspect_asset。"
+                    )
+                    obj["content"] = slim
+                    size = len(json.dumps(obj, ensure_ascii=False))
+            total += size
+        return objects
 
     def _visible(self, result: SearchResult, result_set: ResultSet) -> Mapping[str, object]:
         objects = []
@@ -203,49 +469,33 @@ class MemoryReadTools:
             objects.append(
                 {
                     "handle": entry.handle,
+                    "ref_token": f"{result_set.id}:{entry.handle}",
                     "object_kind": entry.object_kind,
+                    "object_id": entry.object_id,
                     "stale": entry.stale,
                     "stale_reason": entry.stale_reason,
                     "score": round(float(hit.score), 6),
                     "channels": dict(hit.channels),
                     "matched_fields": list(hit.matched_fields),
-                    "content": self._sanitize(hit),
+                    "content": self._preview_content(hit),
                 }
             )
+        self._cap_total_preview(objects)
         return {
             "result_set_id": result_set.id,
             "objects": objects,
             "has_more": result.has_more,
-            "continuation": dict(result.continuation),
+            "continuation": result.continuation,
             "channels": [self._channel_payload(item) for item in result.channels],
             "coverage": dict(result.coverage),
             "note": (
-                "交付对象时使用这里的 handle。事件成员不等同于已交付图片；"
-                "同句柄只在本结果集内有效。"
+                "这是有界预览：event 的 members/content_items 最多 4 条、单条 300 字；"
+                "asset 的 OCR/正文也有截断。完整 OCR/正文/成员/关联用 read_memory；看图细节用 inspect_asset。"
+                "交付/inspect/read 使用 ref_token 以避免跨结果集同名句柄歧义；"
+                "事件对象的 content.members[*].ref 可直接用于 read/inspect/final。"
+                "事件成员不等同于已交付图片。"
             ),
         }
-
-    @staticmethod
-    def _sanitize(hit: SearchHit) -> Mapping[str, object]:
-        content = dict(hit.content)
-        if hit.ref.is_event:
-            members = content.get("members")
-            if isinstance(members, list):
-                content["members"] = [
-                    {key: value for key, value in item.items() if key not in {"asset_id", "observation_id"}}
-                    if isinstance(item, dict)
-                    else item
-                    for item in members
-                ]
-            items = content.get("content_items")
-            if isinstance(items, list):
-                content["content_items"] = [
-                    {key: value for key, value in item.items() if key not in {"asset_id", "observation_id"}}
-                    if isinstance(item, dict)
-                    else item
-                    for item in items
-                ]
-        return content
 
     @staticmethod
     def _channel_payload(item) -> Mapping[str, object]:
@@ -278,56 +528,61 @@ class MemoryReadTools:
         asset = self._assets.get(entry.asset_id)
         return asset.file_name if asset is not None else ""
 
-    # ---- read -----------------------------------------------------------
+    # ---- 引用解析 ---------------------------------------------------------
 
-    def read(self, arguments: Mapping[str, object], *, scope_id: str) -> ToolOutcome:
-        kind = str(arguments.get("object_kind") or "").strip().lower()
-        if kind not in {"asset", "event"}:
-            return failure("invalid_object_kind", "object_kind 需为 asset 或 event。")
-        handle = str(arguments.get("handle") or "").strip()
-        object_id = str(arguments.get("object_id") or "").strip()
-        ref = self._resolve(scope_id, handle) if handle else None
-        if handle and ref is None:
-            return failure("unknown_handle", "这个 handle 不在本回合结果集里。")
+    def resolve_ref(self, token: str, *, scope_id: str) -> MemoryObjectRef | None:
+        return self._resolve(token, scope_id=scope_id)[0]
+
+    def resolve_deliverable(self, token: str, *, scope_id: str) -> MemoryObjectRef | None:
+        """交付/引用只接受本回合实际返回或读取过的对象，不做全 scope 直接 ID 放行。"""
+        text = str(token or "").strip()
+        if not text or text in self._ambiguous:
+            return None
+        if ":" in text:
+            prefix, _, handle = text.partition(":")
+            if prefix in self._turn_result_sets:
+                result_set = self._result_sets.get(prefix)
+                if result_set is not None and result_set.scope_id == scope_id:
+                    entry = result_set.resolve_object(handle)
+                    return self._entry_ref(entry, scope_id) if entry is not None else None
+        return self._handles.get(text) or self._refs.get(text)
+
+    def label_ref(self, ref: MemoryObjectRef, *, scope_id: str) -> str:
+        if ref.is_event:
+            view = self._views.event(ref.object_id, scope_id=scope_id)
+            return view.title if view is not None else ""
+        asset = self._assets.get(ref.object_id)
+        return asset.file_name if asset is not None else ""
+
+    def _resolve(self, token: str, *, scope_id: str) -> tuple[MemoryObjectRef | None, str]:
+        text = str(token or "").strip()
+        if not text:
+            return None, "missing_reference"
+        if ":" in text:
+            prefix, _, handle = text.partition(":")
+            if prefix in self._turn_result_sets:
+                result_set = self._result_sets.get(prefix)
+                if result_set is not None and result_set.scope_id == scope_id:
+                    entry = result_set.resolve_object(handle)
+                    if entry is None:
+                        return None, "unknown_handle"
+                    ref = self._entry_ref(entry, scope_id)
+                    return (ref, "") if ref is not None else (None, "unknown_handle")
+        if text in self._ambiguous:
+            return None, "ambiguous_reference"
+        ref = self._handles.get(text) or self._refs.get(text)
         if ref is not None:
-            object_id = ref.object_id
-        if not object_id:
-            return failure("missing_reference", "需要 handle 或 object_id。")
-        relation = str(arguments.get("relation") or "self")
-        result = self._read.execute(
-            ReadMemoryRequest(
-                object_kind=ObjectKind.parse(kind),
-                object_id=object_id,
-                scope_id=scope_id,
-                relation=relation,
-                fields=_str_list(arguments.get("fields")),
-                limit=min(100, max(1, int(arguments.get("limit") or 20))),
-                continuation=str(arguments.get("continuation") or ""),
-            )
-        )
-        if not result.ok:
-            return failure(result.reason, f"读取失败：{result.reason}")
-        return ToolOutcome(
-            observation={
-                "payload": dict(result.payload),
-                "ref": result.ref.as_dict() if result.ref is not None else {},
-                "continuation": dict(result.continuation),
-            },
-            model_visible={
-                "content": dict(result.payload),
-                "continuation": dict(result.continuation),
-            },
-        )
+            return ref, ""
+        if text.startswith(("asset_", "evt_")):
+            if text.startswith("evt_"):
+                view = self._views.event(text, scope_id=scope_id)
+                return (view.ref, "") if view is not None else (None, "unknown_handle")
+            view = self._views.asset(text, scope_id=scope_id)
+            return (view.ref, "") if view is not None else (None, "unknown_handle")
+        return None, "unknown_handle"
 
-    def _resolve(self, scope_id: str, handle: str) -> MemoryObjectRef | None:
-        if handle in self._handles:
-            return self._handles[handle]
-        # 同一个 toolbox 实例内通常已经有索引；没有时只在最近结果集里找，
-        # 不跨 scope、不猜同名句柄。
-        for result_set in self._result_sets.list_for_scope(scope_id, limit=5):
-            entry = result_set.resolve_object(handle)
-            if entry is None:
-                continue
+    def _entry_ref(self, entry: ResultSetEntry, scope_id: str) -> MemoryObjectRef | None:
+        try:
             return MemoryObjectRef(
                 object_kind=ObjectKind.parse(entry.object_kind),
                 scope_id=scope_id,
@@ -339,25 +594,203 @@ class MemoryReadTools:
                 stale=entry.stale,
                 stale_reason=entry.stale_reason,
             )
-        return None
+        except ValueError:
+            # 历史结果集可能没有文档身份也没有 stale 原因；不能造一个非法引用。
+            return None
+
+    # ---- read -----------------------------------------------------------
+
+    @staticmethod
+    def _normalize_ref_argument(arguments: Mapping[str, object]) -> Mapping[str, object]:
+        """模型偶尔把完整引用对象塞进 ref/object_ref，而不是句柄字符串。"""
+        for key in ("ref", "object_ref"):
+            raw = arguments.get(key)
+            if isinstance(raw, Mapping):
+                normalized = dict(arguments)
+                normalized[key] = _first_str(raw.get("object_id"))
+                if not normalized.get("object_kind"):
+                    normalized["object_kind"] = raw.get("object_kind") or ""
+                return normalized
+        return arguments
+
+    def read(self, arguments: Mapping[str, object], *, scope_id: str) -> ToolOutcome:
+        arguments = self._normalize_ref_argument(arguments)
+        kind = str(
+            arguments.get("object_kind")
+            or arguments.get("object_type")
+            or arguments.get("type")
+            or ""
+        ).strip().lower()
+        handle = _first_str(
+            arguments.get("handle")
+            # note/描述都让模型直接传 result_set_id:handle；此前只认 handle 别名，
+            # 模型按契约传 ref_token 时 inspect/read 反而报 missing_reference。
+            or arguments.get("ref_token")
+            or arguments.get("ref")
+            or arguments.get("object_ref")
+            or arguments.get("object_refs")
+            or arguments.get("object_handle")
+            or arguments.get("object_handles")
+            or arguments.get("handles")
+        )
+        object_id = _first_str(
+            arguments.get("object_id")
+            or arguments.get("object_ids")
+            or arguments.get("asset_id")
+            or arguments.get("asset_ids")
+        )
+        ref: MemoryObjectRef | None = None
+        if handle:
+            ref, reason = self._resolve(handle, scope_id=scope_id)
+            if ref is None:
+                return failure(reason, "这个引用不在本回合可用的对象里，或同名句柄有歧义。")
+        elif object_id:
+            ref, _reason = self._resolve(object_id, scope_id=scope_id)
+        if ref is not None:
+            object_id = ref.object_id
+            kind = ref.object_kind.value
+        if not object_id:
+            return failure("missing_reference", "需要 handle、ref_token 或 object_id。")
+        if kind not in {"asset", "event"}:
+            if object_id.startswith("evt_"):
+                kind = "event"
+            elif object_id.startswith("asset_"):
+                kind = "asset"
+        if kind not in {"asset", "event"}:
+            return failure("invalid_object_kind", "object_kind 需为 asset 或 event。")
+        relation = _relation_alias(str(arguments.get("relation") or "self"))
+        try:
+            fields = _str_list(arguments.get("fields"), "fields")
+            limit = min(100, max(1, _limit(arguments.get("limit"))))
+        except ValueError as error:
+            return failure("invalid_arguments", str(error))
+        result = self._read.execute(
+            ReadMemoryRequest(
+                object_kind=ObjectKind.parse(kind),
+                object_id=object_id,
+                scope_id=scope_id,
+                relation=relation,
+                fields=fields,
+                limit=limit,
+                continuation=str(arguments.get("continuation") or ""),
+                handle_ref=ref,
+            )
+        )
+        if not result.ok:
+            return failure(result.reason, f"读取失败：{result.reason}")
+        deliverable = self._register_payload(result.payload, scope_id=scope_id)
+        returned_assets = sorted(
+            {
+                str(item.get("object_id") or "")
+                for item in deliverable
+                if item.get("object_kind") == "asset" and item.get("object_id")
+            }
+        )
+        return ToolOutcome(
+            observation={
+                "payload": dict(result.payload),
+                "ref": result.ref.as_dict() if result.ref is not None else {},
+                "continuation": dict(result.continuation),
+                "deliverable_refs": deliverable,
+                "returned_asset_ids": returned_assets,
+            },
+            model_visible={
+                "content": dict(result.payload),
+                "continuation": dict(result.continuation),
+                "deliverable_refs": deliverable,
+                "note": "这里返回的成员/关联对象可直接用 ref_token 或 object_id 交付。",
+            },
+        )
+    def _register_payload(
+        self, payload: Mapping[str, object], *, scope_id: str
+    ) -> list[dict[str, object]]:
+        tokens: list[dict[str, object]] = []
+        for key in ("ref",):
+            raw = payload.get(key)
+            if isinstance(raw, Mapping):
+                ref = self._ref_from_payload(raw, scope_id)
+                if ref is not None:
+                    self._register(ref.object_id, ref, result_set_id=None)
+                    tokens.append(self._ref_token(ref))
+        for key in ("members", "events"):
+            rows = payload.get(key)
+            if not isinstance(rows, (list, tuple)):
+                continue
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                raw = row.get("ref")
+                if not isinstance(raw, Mapping):
+                    continue
+                ref = self._ref_from_payload(raw, scope_id)
+                if ref is None or ref.stale:
+                    continue
+                self._register(ref.object_id, ref, result_set_id=None)
+                tokens.append(self._ref_token(ref))
+        return tokens
+
+    @staticmethod
+    def _ref_from_payload(raw: Mapping[str, object], scope_id: str) -> MemoryObjectRef | None:
+        try:
+            ref = MemoryObjectRef.from_dict(raw)
+        except (ValueError, TypeError):
+            return None
+        if ref.scope_id and scope_id and ref.scope_id != scope_id:
+            return None
+        return ref
+
+    @staticmethod
+    def _ref_token(ref: MemoryObjectRef) -> dict[str, object]:
+        return {
+            "token": ref.object_id,
+            "object_kind": ref.object_kind.value,
+            "object_id": ref.object_id,
+            "stale": ref.stale,
+            "stale_reason": ref.stale_reason,
+        }
 
     # ---- inspect --------------------------------------------------------
 
     def inspect(self, arguments: Mapping[str, object], *, scope_id: str) -> ToolOutcome:
-        question = str(arguments.get("question") or "").strip()
+        arguments = self._normalize_ref_argument(arguments)
+        question = str(arguments.get("question") or arguments.get("query") or "").strip()
         if not question:
-            return failure("missing_question", "inspect_asset 需要具体问题。")
-        handle = str(arguments.get("handle") or "").strip()
-        object_id = str(arguments.get("object_id") or "").strip()
-        ref = self._resolve(scope_id, handle) if handle else None
-        if handle and ref is None:
-            return failure("unknown_handle", "这个 handle 不在本回合结果集里。")
+            question = "请阅读这张图片中可见的文字、菜单、招牌、价格、服饰和关键细节。"
+        handle = _first_str(
+            arguments.get("handle")
+            # note/描述都让模型直接传 result_set_id:handle；此前只认 handle 别名，
+            # 模型按契约传 ref_token 时 inspect/read 反而报 missing_reference。
+            or arguments.get("ref_token")
+            or arguments.get("ref")
+            or arguments.get("object_ref")
+            or arguments.get("object_refs")
+            or arguments.get("object_handle")
+            or arguments.get("object_handles")
+            or arguments.get("handles")
+        )
+        object_id = _first_str(
+            arguments.get("object_id")
+            or arguments.get("object_ids")
+            or arguments.get("asset_id")
+            or arguments.get("asset_ids")
+        )
+        ref: MemoryObjectRef | None = None
+        if handle:
+            ref, reason = self._resolve(handle, scope_id=scope_id)
+            if ref is None:
+                return failure(reason, "这个引用不在本回合可用的对象里，或同名句柄有歧义。")
+        elif object_id:
+            ref, _reason = self._resolve(object_id, scope_id=scope_id)
         if ref is not None:
             if ref.is_event:
-                return failure("not_an_asset", "inspect_asset 只接受资产引用。")
+                return self._not_an_asset(ref)
             object_id = ref.object_id
         if not object_id:
-            return failure("missing_reference", "需要 handle 或 object_id。")
+            return failure("missing_reference", "需要 handle、ref_token 或 object_id。")
+        if object_id.startswith("evt_"):
+            view = self._views.event(object_id, scope_id=scope_id)
+            if view is not None:
+                return self._not_an_asset(view.ref)
         asset = self._assets.get(object_id)
         if asset is None or asset.scope_id != scope_id:
             return failure("asset_missing_or_cross_scope", "资产不存在或不在当前范围。")
@@ -370,7 +803,8 @@ class MemoryReadTools:
                 "这次临时查看没有返回可用结果；不要据此断言图中没有该内容。",
             )
         observation = self._observations.list_by_asset(asset.id)
-        selected = observation[0] if observation else None
+        effective = [item for item in observation if item.active_build_id] or observation
+        selected = effective[0] if effective else None
         return ToolOutcome(
             observation={
                 "asset_id": asset.id,
@@ -381,9 +815,32 @@ class MemoryReadTools:
                 "model_source": "photo_inspector",
             },
             model_visible={
+                "asset_ref": {
+                    "token": asset.id,
+                    "object_kind": "asset",
+                    "object_id": asset.id,
+                },
                 "asset_handle": handle,
                 "question": question,
                 "result": dict(parsed),
                 "note": "这是按问题做的临时查看，未写回长期记忆，也不确认任何人物身份。",
             },
+        )
+    @staticmethod
+    def _not_an_asset(ref: MemoryObjectRef) -> ToolOutcome:
+        return ToolOutcome(
+            observation={
+                "failure_reason": "not_an_asset",
+                "event_ref": ref.as_dict(),
+                "usable_relation": "assets",
+            },
+            model_visible={
+                "error": "not_an_asset",
+                "message": (
+                    "inspect_asset 只接受资产。要看这个事件的成员图，请先 read_memory "
+                    "object_kind=event relation=assets，再用返回的成员 ref/object_id 调用 inspect_asset。"
+                ),
+                "event_ref": ref.as_dict(),
+            },
+            failure_reason="not_an_asset",
         )

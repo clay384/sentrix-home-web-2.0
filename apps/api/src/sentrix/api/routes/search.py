@@ -25,14 +25,20 @@ from sentrix.domain.identity.models import PersonOccurrenceRecord
 from sentrix.domain.media.capture_time import within_time_bounds
 from sentrix.domain.media.models import Asset, MediaType
 from sentrix.domain.retrieval.conditions import Condition
-from sentrix.domain.retrieval.time_expression import parse_time_expression
+from sentrix.domain.retrieval.time_expression import compile_time_expression
 
 log = logging.getLogger("sentrix.api.search")
 
 router = APIRouter(tags=["search"])
 
 
-def _conditions(*, time_range: str, place: str, media_type: str) -> tuple[Condition, ...]:
+def _conditions(
+    *,
+    time_range: str,
+    place: str,
+    media_type: str,
+    time_bounds=None,
+) -> tuple[Condition, ...]:
     """把查询参数变成结构化条件。
 
     **每条都是 HARD。** 1.0 的 ``HardFilterContext.from_spec`` 只把
@@ -40,13 +46,19 @@ def _conditions(*, time_range: str, place: str, media_type: str) -> tuple[Condit
     用户显式填进 ``time_range`` 的东西不该被当成建议。哪天要加 SEMANTIC 档，
     那是一个新的查询参数，不是改这里的默认值。
 
-    **认不出来的时间表达式不产生条件。** ``parse_time_expression`` 返回 ``None`` 时
-    这里跳过——若硬造一个空区间的条件，它的判定会是 UNKNOWN，而 HARD 档下
-    UNKNOWN 一样排除候选，于是「用户输入了个看不懂的时间」会表现为「一张照片都搜不到」。
+    认不出来的时间表达式在入口处明确 422，而不是「跳过条件继续查」——后者会让用户
+    以为「那段时间没有照片」。条件里的 ``bounds`` 与召回使用同一份编译结果。
     """
     built: list[Condition] = []
-    if time_range.strip() and parse_time_expression(time_range) is not None:
-        built.append(Condition(dimension="time", value=time_range.strip(), key="time"))
+    if time_range.strip() and time_bounds is not None:
+        built.append(
+            Condition(
+                dimension="time",
+                value=time_range.strip(),
+                key="time",
+                bounds=time_bounds,
+            )
+        )
     if place.strip():
         built.append(Condition(dimension="place", value=place.strip(), key="place"))
     if media_type.strip():
@@ -186,7 +198,14 @@ def search_assets(
     except AmbiguousPersonName as error:
         raise ConflictError("有多位已确认人物匹配这个姓名") from error
 
-    time_bounds = parse_time_expression(time_range) if time_range.strip() else None
+    compiled_time = (
+        compile_time_expression(time_range) if time_range.strip() else None
+    )
+    if compiled_time is not None and not compiled_time.ok:
+        raise UnprocessableError(
+            f"时间条件无效（{compiled_time.invalid_reason}），检索没有执行"
+        )
+    time_bounds = compiled_time.bounds if compiled_time is not None else None
     occurrence_by_asset: dict[str, list[PersonOccurrenceRecord]] = {}
     if description.strip():
         occurrence_by_asset = _occurrence_matches(
@@ -215,7 +234,12 @@ def search_assets(
                 media_types=media_types,
                 place=place.strip(),
                 linked_person_assets=linked_assets,
-                conditions=_conditions(time_range=time_range, place=place, media_type=media_type),
+                conditions=_conditions(
+                time_range=time_range,
+                place=place,
+                media_type=media_type,
+                time_bounds=time_bounds,
+            ),
             )
         )
 

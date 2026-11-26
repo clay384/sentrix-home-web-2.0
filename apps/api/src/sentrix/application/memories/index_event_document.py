@@ -155,7 +155,15 @@ class IndexEventDocument:
             source_id=observation.id,
             model_name=self._embedder.model_id,
         )
-        return record.vector if record is not None else None
+        if record is None:
+            return None
+        # 复用必须证明向量来自当前文本与当前 revision；只贴新 metadata 不算修复。
+        expected = hashlib.sha256(text.encode()).hexdigest()[:16]
+        if str(record.metadata.get("text_hash") or "") != expected:
+            return None
+        if str(record.metadata.get("revision") or "") != str(observation.revision):
+            return None
+        return record.vector
 
     def _mirror(self, record: VectorRecord) -> None:
         if self._index is None:

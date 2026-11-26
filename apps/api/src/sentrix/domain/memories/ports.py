@@ -310,8 +310,21 @@ class EventDocumentRepository(Protocol):
     def list_active(self, scope_id: str | None, *, limit: int = 1000) -> Sequence[EventDocument]: ...
 
     def search_terms(
-        self, query: str, *, scope_id: str | None, limit: int
+        self,
+        query: str,
+        *,
+        scope_id: str | None,
+        limit: int,
+        eligible_event_ids: frozenset[str] | None = None,
     ) -> Sequence[EventSearchHit]: ...
+
+    def count_active(self, scope_id: str | None) -> int:
+        """active 文档数；用于把「索引落后」与「合法空库」分开。"""
+        ...
+
+    def canonical_event_id(self, event_id: str) -> tuple[str, str]:
+        """→ ``(归一到的事件 id, 失败原因)``。循环/超限时第二个元素非空。"""
+        ...
 
     def redirect(self, *, scope_id: str, old_event_id: str, new_event_id: str) -> None: ...
 

@@ -171,8 +171,10 @@ class VectorTableRepository:
             metadata=_decode_map(row["metadata_json"]),
         )
 
-    def count(self, *, space: str, model_name: str | None = None) -> int:
-        """按 (space, 可选 model) 计数。
+    def count(
+        self, *, space: str, model_name: str | None = None, scope_id: str | None = None
+    ) -> int:
+        """按 (space, 可选 model, 可选 scope) 计数。
 
         模型维度必须可选且**默认不过滤**：应用层要用同一个口径去和 Qdrant 的
         collection 计数比对，两边只要有一边多带了过滤条件，比对就恒不成立。
@@ -182,6 +184,9 @@ class VectorTableRepository:
         if model_name:
             sql += " AND model_name = ?"
             params.append(model_name)
+        if scope_id:
+            sql += " AND scope_id = ?"
+            params.append(scope_id)
         with self._database.connect() as connection:
             row = connection.execute(sql, tuple(params)).fetchone()
         return int(row[0]) if row else 0
@@ -194,12 +199,17 @@ class VectorTableRepository:
         limit: int,
         scope_id: str | None = None,
         model_name: str | None = None,
+        source_ids: frozenset[str] | None = None,
     ) -> Sequence[VectorHit]:
         if not vector or limit < 1:
             return []
         rows = self._fetch(space=space, scope_id=scope_id, model_name=model_name)
         scored: list[VectorHit] = []
         for row in rows:
+            # 资格集合必须在截断前生效：扫描顺序与相似度顺序无关，先取 top-k 再过滤
+            # 只能删掉不合格项，补不回被挤掉的合格项。
+            if source_ids is not None and row["source_id"] not in source_ids:
+                continue
             candidate = _decode_list(row["vector_json"])
             # 维度不一致的行直接跳过：拿 768 维查询去和 512 维旧向量算余弦，
             # 结果恒为 0.0，会以「相似度很低」的形态混进结果里而不是被识别为脏数据。

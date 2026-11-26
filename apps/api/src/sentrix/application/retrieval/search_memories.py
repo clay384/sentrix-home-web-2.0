@@ -1,66 +1,71 @@
 """统一记忆搜索编排：一个入口，本轮实现图片事件/资产。
 
-- 资产：复用既有 metadata/entity/lexical/text/visual 通道与融合，严格条件在融合后复核。
-- 事件：event_fts / event_vector / member_detail 三路按名次 RRF（k=60，同权 1.0）。
-- 每个命中都经 ADR-001 读取视图，姓名与成员按当前权威状态重新验证。
+顺序是这份实现的核心：
+
+1. ``MemoryQueryCompiler`` 先把请求编译成**可执行资格**（时间边界、媒体边界、人物、
+   时地硬条件）与 ``unsupported`` / ``invalid``；
+2. 资格传给各通道，在取 top-k **之前**生效；
+3. 读出时再用当前读取视图复核，防止派生索引落后；
+4. query 为空的纯条件请求走确定性枚举，零 embedding 调用；
+5. ``match=exact`` 是规范化字面子串，事件 exact 不跑语义向量。
 
 不调用视觉模型做隐式复核；原图查看只属于显式 inspect_asset。
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Sequence
-from datetime import datetime
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
-from sentrix.application.memories.read_memory_view import ReadMemoryViews
+from sentrix.application.memories.read_memory_view import EventReadView, ReadMemoryViews
 from sentrix.application.memories.search_events import SearchEventDocuments
+from sentrix.application.retrieval.compile_memory_query import (
+    CompiledQuery,
+    MemoryQueryCompiler,
+)
 from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, RetrieveEvidence
-from sentrix.domain.assistant.models import AmbiguousPersonName
-from sentrix.domain.assistant.ports import PersonDirectory
-from sentrix.domain.identity.ports import FaceRepository
 from sentrix.domain.media.capture_time import within_time_bounds
-from sentrix.domain.media.models import MediaType
-from sentrix.domain.media.ports import ObservationRepository
+from sentrix.domain.media.memory_refs import MemoryObjectRef, ObjectKind
+from sentrix.domain.media.models import MediaType, Observation
+from sentrix.domain.media.ports import AssetRepository, ObservationRepository
+from sentrix.domain.memories.events import EventDocument
 from sentrix.domain.memories.ports import EventRepository
-from sentrix.domain.retrieval.conditions import Condition
+from sentrix.domain.places.matching import place_admin_matches
+from sentrix.domain.retrieval.lexical import normalize_text
 from sentrix.domain.retrieval.memory_search import (
     ChannelReport,
     ChannelStatus,
     ConditionScope,
-    MatchMode,
-    SearchFilters,
     SearchGranularity,
     SearchHit,
     SearchRequest,
     SearchResult,
+    decode_continuation,
+    encode_continuation,
 )
 from sentrix.domain.retrieval.ports import LexicalSearch
-from sentrix.domain.retrieval.query_contracts import Strictness
-from sentrix.domain.retrieval.time_expression import parse_time_expression
 from sentrix.infrastructure.persistence.repositories.scope_versions import SqliteScopeVersions
-
-log = logging.getLogger("sentrix.retrieval.search_memories")
 
 _STATUS = {
     "ok": ChannelStatus.OK,
     "degraded": ChannelStatus.DEGRADED,
     "error": ChannelStatus.ERROR,
+    "not_run": ChannelStatus.NOT_RUN,
 }
 
 
-def _media_types(values: Sequence[str]) -> tuple[MediaType, ...]:
-    types: list[MediaType] = []
-    for item in values:
-        try:
-            types.append(MediaType(str(item)))
-        except ValueError:
-            continue
-    return tuple(types)
-
-
-def _iso(value: datetime | None) -> str:
+def _iso(value) -> str:
     return value.isoformat() if value is not None else ""
+
+
+def _fragment(value: str, needle: str, width: int = 80) -> str:
+    text = str(value or "")
+    position = normalize_text(text).find(normalize_text(needle))
+    if position < 0:
+        return text[:width]
+    start = max(0, position - width // 3)
+    end = min(len(text), position + len(needle) + width // 3)
+    return text[start:end]
 
 
 class SearchMemories:
@@ -72,128 +77,136 @@ class SearchMemories:
         observations: ObservationRepository,
         events: EventRepository,
         event_search: SearchEventDocuments,
-        people: PersonDirectory,
-        faces: FaceRepository,
         views: ReadMemoryViews,
         versions: SqliteScopeVersions,
+        compiler: MemoryQueryCompiler,
+        assets: AssetRepository,
     ) -> None:
         self._retrieval = retrieval
         self._lexical = lexical
         self._observations = observations
         self._event_repository = events
         self._event_search = event_search
-        self._people = people
-        self._faces = faces
         self._views = views
         self._versions = versions
+        self._compiler = compiler
+        self._assets = assets
 
     def execute(
         self, request: SearchRequest, *, scope_id: str, graph_enabled: bool = False
     ) -> SearchResult:
-        problems = request.unsupported()
-        if problems:
+        compiled = self._compiler.compile(request, scope_id=scope_id)
+        if compiled.unsupported:
             return SearchResult(
                 request=request,
                 hits=(),
-                channels=(ChannelReport("capability", ChannelStatus.UNSUPPORTED, reason=",".join(problems)),),
-                unsupported=problems,
-                coverage={"complete": False, "reason": "unsupported_capability"},
+                channels=(
+                    ChannelReport(
+                        "capability",
+                        ChannelStatus.UNSUPPORTED,
+                        reason=",".join(compiled.unsupported),
+                    ),
+                ),
+                unsupported=compiled.unsupported,
+                coverage={
+                    "execution_complete": False,
+                    "invalid_request": True,
+                    "applied_filters": list(compiled.applied_filters),
+                },
+            )
+        if compiled.invalid_reason:
+            return SearchResult(
+                request=request,
+                hits=(),
+                channels=(
+                    ChannelReport("capability", ChannelStatus.ERROR, reason=compiled.invalid_reason),
+                ),
+                coverage={
+                    "execution_complete": False,
+                    "invalid_request": True,
+                    "invalid_reason": compiled.invalid_reason,
+                    "applied_filters": list(compiled.applied_filters),
+                },
             )
         if request.granularity is SearchGranularity.ASSET:
-            return self._assets(request, scope_id=scope_id, graph_enabled=graph_enabled)
-        return self._events(request, scope_id=scope_id)
+            if compiled.exactly and compiled.has_content:
+                return self._exact_assets(compiled, scope_id=scope_id)
+            if not compiled.has_content:
+                return self._condition_assets(compiled, scope_id=scope_id)
+            return self._semantic_assets(compiled, scope_id=scope_id, graph_enabled=graph_enabled)
+        if compiled.exactly and compiled.has_content:
+            return self._exact_events(compiled, scope_id=scope_id)
+        if not compiled.has_content:
+            return self._condition_events(compiled, scope_id=scope_id)
+        return self._semantic_events(compiled, scope_id=scope_id)
 
-    # ---- 资产 -----------------------------------------------------------
+    # ---- 公共 -------------------------------------------------------------
 
-    def _person_assets(
-        self, filters: SearchFilters, scope_id: str
-    ) -> tuple[tuple[set[str], ...] | None, set[str] | None, tuple[ChannelReport, ...]]:
-        """返回每人各自的资产集合、用于 same_asset 的交集，以及通道报告。
-
-        姓名必须解析成已确认实体；同名歧义不偷偷选一个。人物 ID 直接查出现关联，
-        未确认 ID 的关联照片保持 candidate 口径，不称作“这个人的照片”。
-        """
-        reports: list[ChannelReport] = []
-        sets: list[set[str]] = []
-        for name in filters.person_names:
-            try:
-                profile = self._people.lookup(name, scope_id)
-            except AmbiguousPersonName:
-                reports.append(
-                    ChannelReport("person", ChannelStatus.ERROR, reason=f"ambiguous_person:{name}")
-                )
-                return None, set(), tuple(reports)
-            if profile is None or not profile.confirmed:
-                reports.append(
-                    ChannelReport("person", ChannelStatus.ERROR, reason=f"unresolved_person:{name}")
-                )
-                return None, set(), tuple(reports)
-            sets.append(set(self._people.asset_ids(profile)))
-        for person_id in filters.person_ids:
-            sets.append(set(self._faces.asset_ids_for_person(person_id, scope_id=scope_id)))
-        if not sets:
-            return None, None, tuple(reports)
-        intersection = set(sets[0])
-        for item in sets[1:]:
-            intersection &= item
-        reports.append(
-            ChannelReport("person", ChannelStatus.OK, candidate_count=len(intersection))
+    def _offset(self, compiled: CompiledQuery) -> tuple[int, int | None]:
+        return decode_continuation(
+            compiled.request.continuation, query_hash=compiled.request.query_hash()
         )
-        return tuple(sets), intersection, tuple(reports)
 
-    def _assets(
-        self, request: SearchRequest, *, scope_id: str, graph_enabled: bool
+    def _continuation(self, compiled: CompiledQuery, offset: int, pool: int) -> str:
+        return encode_continuation(
+            offset=offset,
+            query_hash=compiled.request.query_hash(),
+            candidate_pool=pool,
+        )
+
+    def _invalid_continuation(self, compiled: CompiledQuery, error: ValueError) -> SearchResult:
+        return SearchResult(
+            request=compiled.request,
+            hits=(),
+            channels=(ChannelReport("pagination", ChannelStatus.ERROR, reason=str(error)),),
+            coverage={
+                "execution_complete": False,
+                "invalid_request": True,
+                "invalid_reason": str(error),
+            },
+        )
+
+    def _base_coverage(self, compiled: CompiledQuery, *, scope_id: str) -> dict[str, object]:
+        return {
+            "applied_filters": list(compiled.applied_filters),
+            "invalid_reason": "",
+            "cacheable": self._versions.cacheable(scope_id),
+            "eligible_assets": (
+                len(compiled.eligible_assets) if compiled.eligible_assets is not None else None
+            ),
+            "eligible_events": (
+                len(compiled.eligible_events) if compiled.eligible_events is not None else None
+            ),
+            "time_bounds": (
+                [_iso(compiled.bounds[0]), _iso(compiled.bounds[1])]
+                if compiled.bounds is not None
+                else []
+            ),
+            "time_precision": compiled.time.precision if compiled.time is not None else "",
+        }
+
+    # ---- 资产：语义 -------------------------------------------------------
+
+    def _semantic_assets(
+        self, compiled: CompiledQuery, *, scope_id: str, graph_enabled: bool
     ) -> SearchResult:
-        _sets, linked, person_reports = self._person_assets(request.filters, scope_id)
-        if linked is not None and not linked:
-            return SearchResult(
-                request=request,
-                hits=(),
-                channels=person_reports,
-                candidate_count=0,
-                coverage={"complete": False, "reason": "person_condition_unresolved_or_empty"},
-            )
-        bounds = None
-        if request.filters.time:
-            bounds = parse_time_expression(request.filters.time)
-        conditions: list[Condition] = []
-        if bounds is not None:
-            conditions.append(
-                Condition(
-                    "time",
-                    request.filters.time,
-                    key="time",
-                    strictness=Strictness.HARD if request.filters.time_strict else Strictness.SEMANTIC,
-                )
-            )
-        if request.filters.place:
-            conditions.append(
-                Condition(
-                    "place",
-                    request.filters.place,
-                    key="place",
-                    strictness=Strictness.HARD if request.filters.place_strict else Strictness.SEMANTIC,
-                )
-            )
-        media = _media_types(request.filters.media_types) or (MediaType.IMAGE,)
-        if request.match is MatchMode.EXACT:
-            return self._exact_assets(
-                request, scope_id=scope_id, linked=linked, media=media, person_reports=person_reports
-            )
+        try:
+            offset, _pool = self._offset(compiled)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        request = compiled.request
         result = self._retrieval.execute(
             EvidenceRequest(
-                text=request.query.strip()
-                or request.filters.place
-                or request.filters.scene
-                or request.filters.time,
+                text=request.query.strip(),
                 scope_id=scope_id or None,
                 limit=max(1, request.limit) * 4,
                 graph_enabled=graph_enabled,
-                media_types=media,
-                time_bounds=bounds,
-                place=request.filters.place,
-                linked_person_assets=tuple(sorted(linked)) if linked is not None else None,
-                conditions=tuple(conditions),
+                # 媒体/时地只作资格，不再作为 metadata 锚点输入（F01）。
+                media_types=(),
+                time_bounds=None,
+                place="",
+                eligible_asset_ids=compiled.eligible_assets,
+                conditions=(),
             )
         )
         channels = tuple(
@@ -205,313 +218,802 @@ class SearchMemories:
                 reason=trace.reason,
             )
             for trace in result.channel_trace
-        ) + person_reports
-        offset = self._offset(request)
-        hits: list[SearchHit] = []
-        for candidate in result.hits[offset : offset + request.limit]:
+        )
+        allowed: list[SearchHit] = []
+        for candidate in result.hits:
             view = self._views.asset(candidate.asset_id, scope_id=scope_id)
-            if view is None:
+            if view is None or not self._asset_passes(compiled, view):
                 continue
-            content = {
-                "file_name": view.file_name,
-                "media_type": view.media_type,
-                "captured_at": _iso(view.captured_at),
-                "captured_location": view.captured_location,
-                "observation_revision": view.ref.observation_revision,
-                "short_caption": view.selected.short_caption if view.selected else "",
-                "detail_caption": view.selected.detail_caption if view.selected else "",
-                "caption": view.selected.caption if view.selected else "",
-                "ocr_text": view.selected.ocr_text if view.selected else "",
-                "tags": list(view.selected.tags) if view.selected else [],
-                "entities": [item.name for item in view.selected.entities] if view.selected else [],
-                "place": self._place_text(view),
-                "people": [
-                    {
-                        "person_id": item.person_id,
-                        "label": item.label,
-                        "name": item.name,
-                        "identity_state": item.identity_state,
-                        "description": item.description,
-                    }
-                    for item in view.occurrences
-                ],
-                "stale_reason": view.stale_reason,
-            }
-            hits.append(
+            allowed.append(
                 SearchHit(
                     ref=view.ref,
                     score=float(candidate.score),
                     channels=dict(candidate.channels),
-                    evidence_refs=(), 
+                    evidence_refs=self._asset_evidence(view),
+                    content=self._asset_content(view),
+                    related=view.event_refs,
+                )
+            )
+        window = allowed[offset : offset + request.limit]
+        exhausted = offset + len(window) >= len(allowed)
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage.update(
+            {
+                "execution_complete": all(
+                    item.status in {ChannelStatus.OK, ChannelStatus.NOT_RUN} for item in channels
+                ),
+                "search_partial": any(
+                    item.status in {ChannelStatus.DEGRADED, ChannelStatus.ERROR} for item in channels
+                ),
+                "candidate_pool_exhausted": exhausted,
+                "scope_exhausted": False,
+                "no_match": not allowed,
+                "backend": result.backend,
+                "degraded_reason": result.degraded_reason,
+                "excluded_count": result.excluded_count,
+            }
+        )
+        return SearchResult(
+            request=request,
+            hits=tuple(window),
+            channels=channels,
+            candidate_count=len(allowed),
+            returned=len(window),
+            has_more=not exhausted,
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(allowed))
+            ),
+            coverage=coverage,
+        )
+
+    # ---- 资产：纯条件 -----------------------------------------------------
+
+    def _condition_assets(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        candidates = self._compiler.scope_assets(scope_id)
+        eligible = compiled.eligible_assets
+        ordered: list = []
+        for asset in candidates:
+            if eligible is not None and asset.id not in eligible:
+                continue
+            view = self._views.asset(asset.id, scope_id=scope_id)
+            if view is None or not self._asset_passes(compiled, view):
+                continue
+            ordered.append(view)
+        ordered.sort(key=lambda view: view.ref.object_id)
+        ordered.sort(
+            key=lambda view: view.captured_at.isoformat() if view.captured_at else "",
+            reverse=True,
+        )
+        hits = [
+            SearchHit(
+                ref=view.ref,
+                score=1.0,
+                channels={"conditions": rank},
+                evidence_refs=self._asset_evidence(view),
+                content=self._asset_content(view),
+                related=view.event_refs,
+            )
+            for rank, view in enumerate(ordered, start=1)
+        ]
+        window = hits[offset : offset + compiled.request.limit]
+        exhausted = offset + len(window) >= len(hits)
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage.update(
+            {
+                "execution_complete": True,
+                "search_partial": False,
+                "candidate_pool_exhausted": exhausted,
+                "scope_exhausted": exhausted,
+                "no_match": not hits,
+                "backend": "deterministic_conditions",
+            }
+        )
+        return SearchResult(
+            request=compiled.request,
+            hits=tuple(window),
+            channels=(
+                ChannelReport(
+                    "conditions", ChannelStatus.OK, candidate_count=len(hits), backend="sqlite"
+                ),
+                ChannelReport(
+                    "embedding", ChannelStatus.NOT_RUN, reason="pure_condition_query"
+                ),
+            ),
+            candidate_count=len(hits),
+            returned=len(window),
+            has_more=not exhausted,
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(hits))
+            ),
+            coverage=coverage,
+        )
+
+    # ---- 资产：exact ------------------------------------------------------
+
+    def _exact_assets(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        fetch_limit = max(400, compiled.request.limit * 40)
+        rows = self._lexical.search_terms_substring(
+            compiled.query,
+            scope_id=scope_id or None,
+            field_types=compiled.exact_field_types,
+            limit=fetch_limit,
+            eligible_asset_ids=compiled.eligible_assets,
+        )
+        truncated = len(rows) >= fetch_limit
+        grouped: dict[str, dict[str, set[str]]] = {}
+        for asset_id, field_type, value in rows:
+            grouped.setdefault(asset_id, {}).setdefault(field_type, set()).add(value)
+        ordered = sorted(grouped.items(), key=lambda item: (-len(item[1]), item[0]))
+        hits: list[SearchHit] = []
+        for asset_id, field_values in ordered:
+            view = self._views.asset(asset_id, scope_id=scope_id)
+            if view is None or not self._asset_passes(compiled, view):
+                continue
+            matched = tuple(sorted(field_values))
+            fragments = [
+                _fragment(value, compiled.query)
+                for values in field_values.values()
+                for value in sorted(values)[:1]
+            ]
+            content = self._asset_content(view)
+            content["matching_fragments"] = fragments
+            hits.append(
+                SearchHit(
+                    ref=view.ref,
+                    score=float(sum(len(values) for values in field_values.values())),
+                    channels={"exact": len(hits) + 1},
+                    matched_fields=matched,
+                    evidence_refs=self._asset_evidence(view),
                     content=content,
                     related=view.event_refs,
                 )
             )
-        returned = len(hits)
-        exhausted = offset + returned >= len(result.hits)
-        continuation = (
-            {}
-            if exhausted
-            else {"offset": offset + returned, "candidate_pool": len(result.hits)}
-        )
-        return SearchResult(
-            request=request,
-            hits=tuple(hits),
-            channels=channels,
-            candidate_count=len(result.hits),
-            returned=returned,
-            has_more=bool(continuation),
-            continuation=continuation,
-            coverage={
-                "complete": all(item.status is ChannelStatus.OK for item in channels),
-                "excluded_count": result.excluded_count,
-                "backend": result.backend,
-                "degraded_reason": result.degraded_reason,
-                "cacheable": self._versions.cacheable(scope_id),
+        window = hits[offset : offset + compiled.request.limit]
+        exhausted = offset + len(window) >= len(hits)
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage.update(
+            {
+                "execution_complete": not truncated,
+                "search_partial": truncated,
+                "truncated_reason": "exact_fetch_limit" if truncated else "",
                 "candidate_pool_exhausted": exhausted,
-            },
+                "scope_exhausted": exhausted and not truncated,
+                "no_match": not hits,
+                "match": "exact",
+                "exact_field_types": list(compiled.exact_field_types),
+            }
         )
-
-    def _exact_assets(
-        self,
-        request: SearchRequest,
-        *,
-        scope_id: str,
-        linked: set[str] | None,
-        media: tuple[MediaType, ...],
-        person_reports: tuple[ChannelReport, ...],
-    ) -> SearchResult:
-        whole = request.query.strip()
-        found = self._lexical.exact_assets(whole, scope_id=scope_id or None)
-        if linked is not None:
-            found = found & linked
-        asset_ids = sorted(found)
-        offset = self._offset(request)
-        window = asset_ids[offset : offset + request.limit]
-        hits: list[SearchHit] = []
-        for asset_id in window:
-            view = self._views.asset(asset_id, scope_id=scope_id)
-            if view is None or MediaType(view.media_type) not in media:
-                continue
-            hits.append(
-                SearchHit(
-                    ref=view.ref,
-                    score=1.0,
-                    channels={"exact": 1},
-                    matched_fields=("capture_text",),
-                    content={
-                        "file_name": view.file_name,
-                        "media_type": view.media_type,
-                        "captured_at": _iso(view.captured_at),
-                        "short_caption": view.selected.short_caption if view.selected else "",
-                        "detail_caption": view.selected.detail_caption if view.selected else "",
-                        "ocr_text": view.selected.ocr_text if view.selected else "",
-                        "place": self._place_text(view),
-                        "stale_reason": view.stale_reason,
-                    },
-                    related=view.event_refs,
-                )
-            )
-        exhausted = offset + len(hits) >= len(asset_ids)
         return SearchResult(
-            request=request,
-            hits=tuple(hits),
-            channels=(ChannelReport("exact", ChannelStatus.OK, candidate_count=len(asset_ids)),)
-            + person_reports,
-            candidate_count=len(asset_ids),
-            returned=len(hits),
+            request=compiled.request,
+            hits=tuple(window),
+            channels=(
+                ChannelReport("exact", ChannelStatus.OK, candidate_count=len(hits), backend="sqlite"),
+                ChannelReport(
+                    "vector",
+                    ChannelStatus.NOT_RUN,
+                    reason="exact_never_uses_semantic",
+                ),
+            ),
+            candidate_count=len(hits),
+            returned=len(window),
             has_more=not exhausted,
-            continuation={} if exhausted else {"offset": offset + len(hits)},
-            coverage={"complete": True, "match": "exact"},
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(hits))
+            ),
+            coverage=coverage,
         )
 
-    # ---- 事件 -----------------------------------------------------------
+    # ---- 事件：语义 -------------------------------------------------------
 
-    def _events(self, request: SearchRequest, *, scope_id: str) -> SearchResult:
-        person_sets, linked, person_reports = self._person_assets(request.filters, scope_id)
-        if linked is not None and not linked:
-            return SearchResult(
-                request=request,
-                hits=(),
-                channels=person_reports,
-                coverage={"complete": False, "reason": "person_condition_unresolved_or_empty"},
-            )
+    def _semantic_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        request = compiled.request
         detail_ranks = self._member_detail_ranks(request.query, scope_id, request.limit)
-        results = self._event_search.execute(
+        outcome = self._event_search.search(
             query=request.query,
             scope_id=scope_id,
             limit=max(request.limit * 4, 20),
             member_detail_ranks=detail_ranks,
+            eligible_event_ids=compiled.eligible_events,
         )
-        vector_status = _STATUS.get(
-            str(getattr(self._event_search, "last_vector_status", "not_configured")),
-            ChannelStatus.NOT_RUN,
-        )
-        channels: list[ChannelReport] = [
-            ChannelReport("event_fts", ChannelStatus.OK),
-            ChannelReport(
-                "event_vector",
-                vector_status,
-                reason=str(getattr(self._event_search, "last_vector_reason", "")),
-            ),
-            ChannelReport(
-                "member_detail",
-                ChannelStatus.OK if request.query.strip() else ChannelStatus.NOT_RUN,
-                candidate_count=len(detail_ranks),
-            ),
-        ] + list(person_reports)
-        bounds = parse_time_expression(request.filters.time) if request.filters.time else None
-        offset = self._offset(request)
         hits: list[SearchHit] = []
-        for result in results:
+        for result in outcome.results:
             view = self._views.event(result.event_id, scope_id=scope_id)
-            if view is None:
+            if view is None or not self._event_passes(compiled, view):
                 continue
-            if not self._event_passes(
-                view, request, person_sets=person_sets, linked=linked, bounds=bounds
-            ):
-                continue
-            content = {
-                "title": view.title,
-                "event_type": view.event_type,
-                "summary": view.summary,
-                "short_summary": view.short_summary,
-                "summary_state": view.summary_state,
-                "summary_source": view.summary_source,
-                "stale_reason": view.stale_reason,
-                "content_items": [
-                    {"text": item.text, "asset_id": item.asset_id, "observation_id": item.observation_id}
-                    for item in view.content_items
-                ],
-                "members": [
-                    {
-                        "asset_id": member.ref.object_id,
-                        "observation_id": member.ref.observation_id,
-                        "media_type": member.media_type,
-                        "captured_at": _iso(member.captured_at),
-                        "text": member.text,
-                    }
-                    for member in view.members
-                ],
-                "people": [
-                    {
-                        "person_id": person.person_id,
-                        "label": person.label,
-                        "name": person.name,
-                        "identity_states": list(person.identity_states),
-                        "pending": person.pending,
-                    }
-                    for person in view.people
-                ],
-                "time": {
-                    "capture_start": _iso(view.time.capture_start),
-                    "capture_end": _iso(view.time.capture_end),
-                    "precision": view.time.precision,
-                    "display_time": view.time.display_time,
-                },
-                "place": {
-                    "display_place": view.place.display_place,
-                    "physical_locations": list(view.place.physical_locations),
-                    "scene": list(view.place.scene),
-                    "conflict": view.place.conflict,
-                },
-                "coverage": {
-                    "included_members": view.coverage.included_members,
-                    "excluded_members": view.coverage.excluded_members,
-                },
-            }
+            matched_conditions = self._event_witness_fields(compiled, result.event_id)
             hits.append(
                 SearchHit(
                     ref=view.ref,
                     score=float(result.score),
-                    channels={name: 1 for name in result.channels},
-                    matched_fields=result.matched_fields,
+                    channels=dict(result.rank_by_channel),
+                    matched_fields=tuple(
+                        dict.fromkeys((*result.matched_fields, *matched_conditions))
+                    ),
                     evidence_refs=result.evidence_refs,
-                    content=content,
-                    related=tuple(member.ref for member in view.members),
+                    content=self._event_content(view, result.matched_observation_ids),
+                    related=self._event_related(view),
                 )
             )
         window = hits[offset : offset + request.limit]
         exhausted = offset + len(window) >= len(hits)
+        channels = tuple(
+            ChannelReport(
+                item.channel,
+                _STATUS.get(item.status, ChannelStatus.ERROR),
+                candidate_count=item.candidate_count,
+                backend=item.backend,
+                reason=item.reason,
+            )
+            for item in outcome.channels
+        )
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage.update(dict(outcome.coverage))
+        coverage.update(
+            {
+                "candidate_pool_exhausted": exhausted,
+                "no_match": not hits,
+                "scope_exhausted": False,
+            }
+        )
         return SearchResult(
             request=request,
             hits=tuple(window),
-            channels=tuple(channels),
+            channels=channels,
             candidate_count=len(hits),
             returned=len(window),
             has_more=not exhausted,
-            continuation={} if exhausted else {"offset": offset + len(window)},
-            coverage={
-                "complete": all(
-                    item.status in {ChannelStatus.OK, ChannelStatus.NOT_RUN} for item in channels
-                ),
-                "cacheable": self._versions.cacheable(scope_id),
-                "candidate_pool_exhausted": exhausted,
-            },
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(hits))
+            ),
+            coverage=coverage,
         )
+
+    # ---- 事件：纯条件 -----------------------------------------------------
+
+    def _condition_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        views: list[EventReadView] = []
+        for document in self._compiler.scope_events(scope_id):
+            if compiled.eligible_events is not None and document.event_id not in compiled.eligible_events:
+                continue
+            view = self._views.event(document.event_id, scope_id=scope_id)
+            if view is None or not self._event_passes(compiled, view):
+                continue
+            views.append(view)
+        views.sort(key=lambda view: view.ref.object_id)
+        views.sort(
+            key=lambda view: view.time.capture_start.isoformat() if view.time.capture_start else "",
+            reverse=True,
+        )
+        hits = [
+            SearchHit(
+                ref=view.ref,
+                score=1.0,
+                channels={"conditions": rank},
+                matched_fields=self._event_condition_fields(compiled, view.ref.object_id),
+                content=self._event_content(view, ()),
+                related=self._event_related(view),
+            )
+            for rank, view in enumerate(views, start=1)
+        ]
+        window = hits[offset : offset + compiled.request.limit]
+        exhausted = offset + len(window) >= len(hits)
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage.update(
+            {
+                "execution_complete": True,
+                "search_partial": False,
+                "candidate_pool_exhausted": exhausted,
+                "scope_exhausted": exhausted,
+                "no_match": not hits,
+                "backend": "deterministic_conditions",
+            }
+        )
+        return SearchResult(
+            request=compiled.request,
+            hits=tuple(window),
+            channels=(
+                ChannelReport(
+                    "conditions", ChannelStatus.OK, candidate_count=len(hits), backend="sqlite"
+                ),
+                ChannelReport(
+                    "embedding", ChannelStatus.NOT_RUN, reason="pure_condition_query"
+                ),
+            ),
+            candidate_count=len(hits),
+            returned=len(window),
+            has_more=not exhausted,
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(hits))
+            ),
+            coverage=coverage,
+        )
+
+    # ---- 事件：exact ------------------------------------------------------
+
+    def _exact_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        needle = normalize_text(compiled.query)
+        documents = list(self._compiler.scope_events(scope_id))
+        observation_ids = [
+            member.observation_id
+            for document in documents
+            for member in document.members
+            if member.observation_id
+        ]
+        observations = self._observations.get_many(observation_ids) if observation_ids else {}
+        hits: list[SearchHit] = []
+        for document in documents:
+            if compiled.eligible_events is not None and document.event_id not in compiled.eligible_events:
+                continue
+            allowed = (
+                frozenset(compiled.exact_field_types)
+                if (compiled.request.filters.fields or compiled.request.content_sources)
+                else None
+            )
+            fields, fragments = _event_exact_matches(
+                document, needle, compiled.request, observations, allowed=allowed
+            )
+            if not fields:
+                continue
+            view = self._views.event(document.event_id, scope_id=scope_id)
+            if view is None or not self._event_passes(compiled, view):
+                continue
+            content = self._event_content(view, ())
+            content["matching_fragments"] = fragments
+            hits.append(
+                SearchHit(
+                    ref=view.ref,
+                    score=float(len(fields)),
+                    channels={"exact": len(hits) + 1},
+                    matched_fields=fields,
+                    content=content,
+                    related=self._event_related(view),
+                )
+            )
+        hits.sort(key=lambda hit: (-hit.score, hit.ref.object_id))
+        window = hits[offset : offset + compiled.request.limit]
+        exhausted = offset + len(window) >= len(hits)
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage.update(
+            {
+                "execution_complete": True,
+                "search_partial": False,
+                "candidate_pool_exhausted": exhausted,
+                "scope_exhausted": exhausted,
+                "no_match": not hits,
+                "match": "exact",
+                "exact_field_types": list(compiled.exact_field_types),
+            }
+        )
+        return SearchResult(
+            request=compiled.request,
+            hits=tuple(window),
+            channels=(
+                ChannelReport("exact", ChannelStatus.OK, candidate_count=len(hits), backend="sqlite"),
+                ChannelReport("vector", ChannelStatus.NOT_RUN, reason="exact_never_uses_semantic"),
+            ),
+            candidate_count=len(hits),
+            returned=len(window),
+            has_more=not exhausted,
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(hits))
+            ),
+            coverage=coverage,
+        )
+
+    # ---- 判定辅助 ---------------------------------------------------------
+
+    def _asset_passes(self, compiled: CompiledQuery, view) -> bool:
+        request = compiled.request
+        try:
+            media = MediaType(view.media_type)
+        except ValueError:
+            return False
+        if media not in compiled.media:
+            return False
+        if compiled.eligible_assets is not None and view.ref.object_id not in compiled.eligible_assets:
+            return False
+        if compiled.bounds is not None and request.filters.time_strict:
+            captured = view.captured_at
+            if captured is None and view.selected is not None:
+                captured = view.selected.captured_at
+            if within_time_bounds(compiled.bounds, captured) is not True:
+                return False
+        if request.filters.place and request.filters.place_strict:
+            if view.place is None or not place_admin_matches(
+                request.filters.place, view.place, self._compiler_aliases
+            ):
+                return False
+        if compiled.scene and not _asset_scene_matches(compiled.scene, view):
+            return False
+        return True
+
+    @property
+    def _compiler_aliases(self):
+        return self._compiler.aliases
+
+    def _event_passes(self, compiled: CompiledQuery, view: EventReadView) -> bool:
+        request = compiled.request
+        if compiled.eligible_events is not None and view.ref.object_id not in compiled.eligible_events:
+            return False
+        if view.members and not any(
+            _media_ok(member.media_type, compiled.media) for member in view.members
+        ):
+            return False
+        if request.filters.time_role == "occurrence":
+            occurrence = view.time.occurrence_time
+            if occurrence is None:
+                return False
+            if compiled.bounds is not None and within_time_bounds(compiled.bounds, occurrence) is not True:
+                return False
+            return True
+        if compiled.bounds is not None:
+            bounds = compiled.bounds
+            dated = [member.captured_at for member in view.members if member.captured_at is not None]
+            if dated:
+                if not any(within_time_bounds(bounds, value) is True for value in dated):
+                    return False
+            elif not request.filters.time_strict:
+                pass
+            elif view.stale_reason or view.time.capture_start is None:
+                return False
+            else:
+                start = view.time.capture_start
+                end = view.time.capture_end or start
+                if (start.utcoffset() is None) != (bounds[0].utcoffset() is None):
+                    return False
+                if (
+                    within_time_bounds(bounds, start) is not True
+                    and within_time_bounds(bounds, end) is not True
+                    and not (start < bounds[1] and end >= bounds[0])
+                ):
+                    return False
+        if request.filters.place:
+            values = [normalize_text(view.place.admin_district)]
+            values.extend(normalize_text(item) for item in view.place.physical_locations)
+            wanted = normalize_text(request.filters.place)
+            if not any(wanted and wanted in value for value in values):
+                if request.filters.place_strict:
+                    return False
+        if compiled.scene:
+            values = [normalize_text(item) for item in view.place.scene]
+            if not any(compiled.scene and normalize_text(compiled.scene) in value for value in values):
+                return False
+        if compiled.person_sets:
+            if request.condition_scope is ConditionScope.EVENT_MEMBERS:
+                for person_set in compiled.person_sets:
+                    if not any(member.ref.object_id in person_set for member in view.members):
+                        return False
+            else:
+                member_conditions = compiled.bounds is not None or bool(request.filters.place)
+                if member_conditions:
+                    if not any(
+                        _view_member_supports_all(compiled, view, member) for member in view.members
+                    ):
+                        return False
+                elif not any(
+                    all(member.ref.object_id in item for item in compiled.person_sets)
+                    for member in view.members
+                ):
+                    return False
+        return True
+
+    def _event_witness_fields(self, compiled: CompiledQuery, event_id: str) -> tuple[str, ...]:
+        rows = compiled.event_witnesses.get(event_id, ())
+        fields: list[str] = []
+        if rows and compiled.bounds is not None:
+            fields.append("time")
+        if rows and compiled.request.filters.place:
+            fields.append("place")
+        if compiled.person_sets:
+            fields.append("person")
+        if compiled.scene:
+            fields.append("scene")
+        return tuple(fields)
+
+    def _event_condition_fields(self, compiled: CompiledQuery, event_id: str) -> tuple[str, ...]:
+        return self._event_witness_fields(compiled, event_id)
 
     def _member_detail_ranks(self, query: str, scope_id: str, limit: int) -> dict[str, int]:
         text = query.strip()
         if not text:
             return {}
-        asset_hits = self._lexical.search_fts(text, scope_id=scope_id or None, limit=max(limit * 4, 20))
+        asset_hits = self._lexical.search_fts(
+            text, scope_id=scope_id or None, limit=max(limit * 4, 20)
+        )
         ranks: dict[str, int] = {}
         for rank, (asset_id, _count) in enumerate(asset_hits, start=1):
             observations = self._observations.list_by_asset(asset_id)
-            if not observations:
+            effective = _effective_observations(observations)
+            if not effective:
                 continue
-            mapping = self._event_repository.events_for_observations(
-                [item.id for item in observations]
-            )
+            mapping = self._event_repository.events_for_observations([item.id for item in effective])
             for event_ids in mapping.values():
                 for event_id in event_ids:
                     ranks.setdefault(event_id, rank)
         return ranks
 
-    def _event_passes(
-        self,
-        view,
-        request: SearchRequest,
-        *,
-        person_sets: tuple[set[str], ...] | None,
-        linked: set[str] | None,
-        bounds: tuple[datetime, datetime] | None,
-    ) -> bool:
-        member_assets = {member.ref.object_id for member in view.members}
-        if person_sets:
-            if request.condition_scope is ConditionScope.EVENT_MEMBERS:
-                # 每个人各自要有成员支持，允许分布在不同成员上。
-                if any(not (member_assets & item) for item in person_sets):
-                    return False
-            elif linked is not None and not (member_assets & linked):
-                return False
-        if bounds is not None:
-            dated = [member.captured_at for member in view.members if member.captured_at is not None]
-            if request.filters.time_strict and not any(
-                within_time_bounds(bounds, value) for value in dated
-            ):
-                return False
-        if request.filters.place and request.filters.place_strict:
-            haystack = " ".join(
-                [view.place.display_place, *view.place.physical_locations, *view.place.scene]
-            ).casefold()
-            if request.filters.place.casefold() not in haystack:
-                return False
-        return True
+    # ---- 内容投影 ---------------------------------------------------------
+
+    @staticmethod
+    def _asset_evidence(view) -> tuple[str, ...]:
+        selected = view.selected
+        if selected is None:
+            return ()
+        return (f"observation:{selected.id}@{selected.revision}",)
+
+    @staticmethod
+    def _asset_content(view) -> dict[str, object]:
+        selected = view.selected
+        return {
+            "file_name": view.file_name,
+            "media_type": view.media_type,
+            "captured_at": _iso(view.captured_at),
+            "captured_location": view.captured_location,
+            "observation_revision": view.ref.observation_revision,
+            "short_caption": selected.short_caption if selected else "",
+            "detail_caption": selected.detail_caption if selected else "",
+            "caption": selected.caption if selected else "",
+            "ocr_text": selected.ocr_text if selected else "",
+            "tags": list(selected.tags) if selected else [],
+            "entities": [item.name for item in selected.entities] if selected else [],
+            "place": SearchMemories._place_text(view),
+            "people": [
+                {
+                    "person_id": item.person_id,
+                    "label": item.label,
+                    "name": item.name,
+                    "identity_state": item.identity_state,
+                    "description": item.description,
+                }
+                for item in view.occurrences
+            ],
+            "stale_reason": view.stale_reason,
+        }
+
+    def _event_content(
+        self, view: EventReadView, matched_observation_ids: Sequence[str]
+    ) -> dict[str, object]:
+        matched = set(matched_observation_ids)
+        member_refs = {member.ref.observation_id: member.ref for member in view.members}
+        return {
+            "title": view.title,
+            "event_type": view.event_type,
+            "summary": view.summary,
+            "short_summary": view.short_summary,
+            "summary_state": view.summary_state,
+            "summary_source": view.summary_source,
+            "stale_reason": view.stale_reason,
+            "content_items": [
+                {
+                    "text": item.text,
+                    "asset_id": item.asset_id,
+                    "observation_id": item.observation_id,
+                    "ref": member_refs[item.observation_id].as_dict()
+                    if item.observation_id in member_refs
+                    else {},
+                    "evidence_refs": list(item.evidence_refs),
+                }
+                for item in view.content_items
+            ],
+            "members": [
+                {
+                    "asset_id": member.ref.object_id,
+                    "observation_id": member.ref.observation_id,
+                    "ref": member.ref.as_dict(),
+                    "media_type": member.media_type,
+                    "captured_at": _iso(member.captured_at),
+                    "text": member.text,
+                    "file_name": member.file_name,
+                    "matched": member.ref.observation_id in matched,
+                }
+                for member in view.members
+            ],
+            "people": [
+                {
+                    "person_id": person.person_id,
+                    "label": person.label,
+                    "name": person.name,
+                    "identity_states": list(person.identity_states),
+                    "pending": person.pending,
+                }
+                for person in view.people
+            ],
+            "time": {
+                "capture_start": _iso(view.time.capture_start),
+                "capture_end": _iso(view.time.capture_end),
+                "precision": view.time.precision,
+                "occurrence_time": _iso(view.time.occurrence_time),
+                "occurrence_time_state": view.time.occurrence_time_state,
+                "display_time": view.time.display_time,
+            },
+            "place": {
+                "display_place": view.place.display_place,
+                "physical_locations": list(view.place.physical_locations),
+                "scene": list(view.place.scene),
+                "admin_district": view.place.admin_district,
+                "conflict": view.place.conflict,
+            },
+            "coverage": {
+                "included_members": view.coverage.included_members,
+                "excluded_members": view.coverage.excluded_members,
+            },
+        }
+
+    @staticmethod
+    def _event_related(view: EventReadView) -> tuple[MemoryObjectRef, ...]:
+        refs: list[MemoryObjectRef] = [member.ref for member in view.members]
+        for item in view.content_items:
+            if not item.asset_id:
+                continue
+            refs.append(
+                MemoryObjectRef(
+                    object_kind=ObjectKind.ASSET,
+                    scope_id=view.ref.scope_id,
+                    object_id=item.asset_id,
+                    observation_id=item.observation_id,
+                    observation_revision=item.observation_revision,
+                )
+            )
+        unique: dict[str, MemoryObjectRef] = {}
+        for ref in refs:
+            unique.setdefault(f"{ref.object_kind.value}:{ref.object_id}:{ref.observation_id}", ref)
+        return tuple(unique.values())
 
     @staticmethod
     def _place_text(view) -> str:
         if view.place is None:
             return ""
-        parts = [
-            view.place.admin.district or view.place.admin.city or view.place.admin.province,
-            view.place.nearest.township or view.place.nearest.locality,
-        ]
-        return " · ".join(dict.fromkeys(item for item in parts if item))
+        # Place.display() 优先返回 precise_address（ATM 源地址）；没有地址时才退回
+        # 行政区/最近地名。只拼 admin/nearest 会把「Hilton Porto Gaia」这类答案丢掉。
+        return view.place.display()
 
-    @staticmethod
-    def _offset(request: SearchRequest) -> int:
-        try:
-            return max(0, int(str(request.continuation or "0")))
-        except ValueError:
-            return 0
+
+def _media_ok(media_type: str, allowed: Sequence[MediaType]) -> bool:
+    try:
+        return MediaType(str(media_type)) in set(allowed)
+    except ValueError:
+        return False
+
+
+def _effective_observations(observations: Sequence[Observation]) -> list[Observation]:
+    """当前有效观察：优先 active_build 的那条，而不是资产的全部历史观察。"""
+    active = [item for item in observations if item.active_build_id]
+    return active or list(observations)
+
+
+def _asset_scene_matches(scene: str, view) -> bool:
+    wanted = normalize_text(scene)
+    if not wanted:
+        return True
+    selected = view.selected
+    if selected is None:
+        return False
+    values = [
+        normalize_text(selected.place),
+        normalize_text(selected.activity),
+        normalize_text(selected.event_type),
+    ]
+    return any(wanted in value for value in values if value)
+
+
+def _view_member_supports_all(compiled: CompiledQuery, view: EventReadView, member) -> bool:
+    request = compiled.request
+    if compiled.bounds is not None and within_time_bounds(compiled.bounds, member.captured_at) is not True:
+        return False
+    # 成员视图没有 admin/physical 两列；事件级地点已由编译阶段的成员 witness 校验过。
+    if compiled.person_sets and not all(
+        _view_member_has_person(member, item) for item in compiled.person_sets
+    ):
+        return False
+    return True
+
+
+def _view_member_has_person(member, person_assets: frozenset[str]) -> bool:
+    # 人物集合是资产集合（编译阶段已解析）；成员 ref 的对象 id 就是资产 id。
+    return member.ref.object_id in person_assets
+
+
+def _event_exact_matches(
+    document: EventDocument,
+    needle: str,
+    request: SearchRequest,
+    observations: Mapping[str, Observation],
+    *,
+    allowed: frozenset[str] | None = None,
+) -> tuple[tuple[str, ...], list[str]]:
+    if not needle:
+        return (), []
+    fields: list[str] = []
+    fragments: list[str] = []
+
+    def match(field: str, value: str) -> None:
+        if allowed is not None and field not in allowed:
+            return
+        normalized = normalize_text(value)
+        if normalized and needle in normalized:
+            fields.append(field)
+            fragments.append(_fragment(value, needle))
+
+    match("summary", document.title)
+    match("summary", document.short_summary)
+    match("summary", document.summary)
+    for item in document.content_items:
+        match("content", item.text)
+    for observation_id in dict.fromkeys(
+        item.observation_id for item in document.content_items if item.observation_id
+    ):
+        observation = observations.get(observation_id)
+        if observation is not None:
+            _match_observation(match, observation)
+    for person in document.participants:
+        match("participant", person.verified_name)
+        match("participant", person.display_label)
+        for description in person.descriptions:
+            match("participant", description)
+    for value in document.place.physical_locations:
+        match("physical_place", value)
+    match("physical_place", document.place.admin_district)
+    for value in document.place.scene:
+        match("scene", value)
+    for member in document.members:
+        match("member_text", member.text)
+        for person in member.person_refs:
+            match("person", person.verified_name)
+            match("person", person.display_label)
+            for description in person.descriptions:
+                match("person", description)
+    unique = tuple(dict.fromkeys(fields))
+    return unique, list(dict.fromkeys(fragments))[:8]
+
+
+def _match_observation(match, observation: Observation) -> None:
+    match("caption", observation.caption)
+    match("short_caption", observation.short_caption)
+    match("detail_caption", observation.detail_caption)
+    match("ocr", observation.ocr_text)
+    match("source_text", observation.source_text)
+    match("activity", observation.activity)
+    match("place", observation.place)
+    for value in observation.tags:
+        match("tags", value)
+    for entity in observation.entities:
+        match("entities", entity.name)
+    for value in observation.objects:
+        match("object", value)
+    for value in observation.clothing:
+        match("clothing", value)
+
+
+__all__ = ["SearchMemories"]

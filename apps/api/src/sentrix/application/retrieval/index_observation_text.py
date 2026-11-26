@@ -42,6 +42,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -99,6 +100,10 @@ def compose_text(observation: Observation, person_text: str = "") -> str:
     ).strip()
 
 
+def _text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 class IndexObservationText:
     """写入侧。构造参数与 ``IndexAssetVisual`` 对称：embedder + 权威仓储。"""
 
@@ -124,7 +129,10 @@ class IndexObservationText:
             if not vector or len(vector) != self._embedder.dimension:
                 raise ValueError("文档嵌入未完成，可用同一来源ID重试补齐")
             for record in self._records(
-                replace(observation, id=source_id), None, tuple(float(v) for v in vector)
+                replace(observation, id=source_id),
+                None,
+                tuple(float(v) for v in vector),
+                text_hash=_text_hash(chunk.text),
             ):
                 self._vectors.upsert(
                     replace(
@@ -157,7 +165,7 @@ class IndexObservationText:
             # sidecar——那是一次注定拿到零向量的往返。
             return TextIndexOutcome(indexed=False, reason="empty_text")
 
-        if not force and self._already_indexed(observation):
+        if not force and self._already_indexed(observation, _text_hash(text)):
             return TextIndexOutcome(indexed=True, reason="already_indexed")
 
         vector = self._embedder.embed_query(text)
@@ -173,7 +181,7 @@ class IndexObservationText:
             )
 
         values = tuple(float(value) for value in vector)
-        records = self._records(observation, event_id, values)
+        records = self._records(observation, event_id, values, text_hash=_text_hash(text))
         for record in records:
             self._vectors.upsert(record)
         # ``event_id`` 为 ``None`` 时少写一行。**1.0 里这条路走不到**——它总是先把观察
@@ -181,21 +189,32 @@ class IndexObservationText:
         # 所以这里留一条退路：没有事件就只写观察那两行，语义空间照样可检索。
         return TextIndexOutcome(indexed=True, rows=len(records), reason="" if event_id else "no_event")
 
-    def _already_indexed(self, observation: Observation) -> bool:
-        """幂等：``semantic/observation`` 那一行在就算写过。
+    def _already_indexed(self, observation: Observation, text_hash: str) -> bool:
+        """幂等必须按**内容依赖**判：source_id 存在不等于向量来自当前文本。
 
-        **只查一行**：三行是同一次调用写的，任何一行在就说明整批写过。
-        三行分别查会让判定依赖写入顺序，而写入顺序不是契约。
+        旧行没有 ``text_hash`` 时返回 False（unverified），宁可重算一次，也不能把
+        旧向量贴上新版本号。三行是同一次调用写的，只查 ``semantic/observation`` 一行。
         """
-        return self._vectors.has_vector(
+        record = self._vectors.get(
             space=scheme.SEMANTIC_SPACE,
             source_type=OBSERVATION_SOURCE,
             source_id=observation.id,
             model_name=self._embedder.model_id,
         )
+        if record is None:
+            return False
+        return (
+            str(record.metadata.get("text_hash") or "") == text_hash
+            and str(record.metadata.get("revision") or "") == str(observation.revision)
+        )
 
     def _records(
-        self, observation: Observation, event_id: str | None, vector: tuple[float, ...]
+        self,
+        observation: Observation,
+        event_id: str | None,
+        vector: tuple[float, ...],
+        *,
+        text_hash: str = "",
     ) -> tuple[VectorRecord, ...]:
         # 字段逐个写出来而不用 ``**common``：字典展开会让 mypy 把值推成 ``object``，
         # 于是 ``VectorRecord`` 的每个字段都成了 arg-type 错误——而那条错误指向的是
@@ -211,7 +230,12 @@ class IndexObservationText:
                 metadata=metadata,
             )
 
-        observation_meta = {"asset_id": observation.asset_id, "event_id": event_id or ""}
+        observation_meta = {
+            "asset_id": observation.asset_id,
+            "event_id": event_id or "",
+            "revision": str(observation.revision),
+            "text_hash": text_hash,
+        }
         records = [
             record(scheme.EPISODIC_SPACE, OBSERVATION_SOURCE, observation.id, dict(observation_meta)),
             record(scheme.SEMANTIC_SPACE, OBSERVATION_SOURCE, observation.id, dict(observation_meta)),

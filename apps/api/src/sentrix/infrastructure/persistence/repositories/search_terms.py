@@ -63,7 +63,14 @@ def _values(raw: object) -> tuple[str, ...]:
         items: Sequence[object] = list(raw)
     else:
         items = [raw]
-    return tuple(value for value in (normalize_text(item) for item in items) if value)
+    # ``entities`` 的元素是 ``ObservationEntity``；写投影要的是名字，不是 dataclass repr。
+    return tuple(
+        value
+        for value in (
+            normalize_text(getattr(item, "name", item)) for item in items
+        )
+        if value
+    )
 
 
 def _insert_term(connection: sqlite3.Connection, row: Sequence[object]) -> None:
@@ -283,12 +290,22 @@ class SqliteLexicalIndex:
 
     # ---- 读取 ----------------------------------------------------------------
 
-    def search_fts(self, query: str, *, scope_id: str | None, limit: int) -> Sequence[tuple[str, int]]:
+    def search_fts(
+        self,
+        query: str,
+        *,
+        scope_id: str | None,
+        limit: int,
+        eligible_asset_ids: frozenset[str] | None = None,
+    ) -> Sequence[tuple[str, int]]:
         """每个 query token 独立查一次，按 asset 累计命中数。
 
         返回 ``(asset_id, 命中 token 数)``。**不同 token 命中同一个 asset 才累加**——
         同一个 token 命中多条 observation（同一 asset 有多条观察）只算一次，
         与 1.0 ``retrieval_indexes.py:316-322`` 的 ``token_hits`` 语义一致。
+
+        ``eligible_asset_ids`` 是硬条件算出的资格集合：不在这里落下，通道的 top-k 就会
+        先被不合格候选占满，之后再过滤只是把它们删掉，合格候选并不会补回来。
         """
         from sentrix.domain.retrieval.lexical import query_tokens
 
@@ -312,7 +329,10 @@ class SqliteLexicalIndex:
                     # （``retrieval_indexes.py:311-315``），跳过该 token 继续。
                     continue
                 for row in rows:
-                    hits[row["asset_id"]] = hits.get(row["asset_id"], 0) + 1
+                    asset_id = row["asset_id"]
+                    if eligible_asset_ids is not None and asset_id not in eligible_asset_ids:
+                        continue
+                    hits[asset_id] = hits.get(asset_id, 0) + 1
         return sorted(hits.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
     def assets_for_person(self, name: str, *, scope_id: str | None) -> frozenset[str]:
@@ -345,7 +365,11 @@ class SqliteLexicalIndex:
         return frozenset(row["asset_id"] for row in rows)
 
     def exact_assets(self, whole_query: str, *, scope_id: str | None) -> frozenset[str]:
-        """库里存在 ``normalized_value`` 与整串 query **完全相等**的行的 asset 集合。"""
+        """库里存在 ``normalized_value`` 与整串 query **完全相等**的行的 asset 集合。
+
+        **这是词法排序的私有加分，不是公开 exact。** 用户可见的 ``match=exact`` 走
+        ``search_terms_substring``——它才是「规范化后的字面子串」。
+        """
         whole = normalize_text(whole_query)
         if not whole:
             return frozenset()
@@ -359,6 +383,50 @@ class SqliteLexicalIndex:
                 "SELECT DISTINCT asset_id FROM observation_search_terms" + clause, params
             ).fetchall()
         return frozenset(row["asset_id"] for row in rows)
+
+    def search_terms_substring(
+        self,
+        query: str,
+        *,
+        scope_id: str | None,
+        field_types: Sequence[str],
+        limit: int,
+        eligible_asset_ids: frozenset[str] | None = None,
+    ) -> Sequence[tuple[str, str, str]]:
+        """公开 exact：规范化字面子串。返回真实命中的 ``(asset_id, field_type, value)``。
+
+        用 ``instr`` 而不是 ``LIKE``：``%`` / ``_`` 在用户查询里是普通字符，不该被当成
+        通配符，否则「100%」这类查询会放大成任意匹配。
+        """
+        needle = normalize_text(query)
+        allowed = tuple(dict.fromkeys(item for item in field_types if item))
+        if not needle or not allowed:
+            return []
+        placeholders = ",".join("?" for _ in allowed)
+        clause = (
+            " WHERE instr(normalized_value, ?) > 0"
+            f" AND field_type IN ({placeholders})"
+        )
+        params: list[object] = [needle, *allowed]
+        if scope_id:
+            clause += " AND scope_id = ?"
+            params.append(scope_id)
+        with self._database.connect() as connection:
+            rows = connection.execute(
+                "SELECT asset_id, field_type, normalized_value FROM observation_search_terms"
+                + clause
+                + " ORDER BY asset_id, field_type, normalized_value LIMIT ?",
+                (*params, max(limit * 8, 200)),
+            ).fetchall()
+        results: list[tuple[str, str, str]] = []
+        for row in rows:
+            asset_id = str(row["asset_id"])
+            if eligible_asset_ids is not None and asset_id not in eligible_asset_ids:
+                continue
+            results.append((asset_id, str(row["field_type"]), str(row["normalized_value"])))
+            if len(results) >= limit:
+                break
+        return results
 
 
 def _observation_terms(observation: Observation) -> list[tuple[str, str]]:

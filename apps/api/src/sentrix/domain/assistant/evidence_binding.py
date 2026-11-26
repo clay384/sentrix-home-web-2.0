@@ -108,6 +108,98 @@ def _retrieval_facts(record: ToolCallRecord) -> list[Fact]:
                 person_names=tuple(sorted(common_people)),
             )
         )
+    objects = visible.get("objects")
+    if isinstance(objects, (list, tuple)):
+        # 新对象契约：search 已经返回完整字段、成员引用与来源。已有描述/OCR/时地
+        # 就是可绑定的材料，不需要为了“取证”再图看一次。
+        member_assets = observation.get("member_asset_ids")
+        if isinstance(member_assets, (list, tuple)) and member_assets:
+            shown = tuple(str(item) for item in (*tuple(asset_ids or ()), *member_assets))
+            facts.append(
+                Fact(
+                    fact_type="retrieval_member_media_set",
+                    value_type=RequirementValueType.MEDIA_SET,
+                    value=tuple(dict.fromkeys(shown)),
+                    scope=filter_scope,
+                    provenance=record.call_id,
+                    coverage=1.0,
+                )
+            )
+        for row in objects:
+            if not isinstance(row, Mapping):
+                continue
+            content = row.get("content")
+            if not isinstance(content, Mapping):
+                continue
+            handle = _text(row.get("ref_token")) or _text(row.get("handle"))
+            scope: dict[str, str] = dict(filter_scope)
+            captured = _text(content.get("captured_at"))
+            if not captured and isinstance(content.get("time"), Mapping):
+                captured = _text(content["time"].get("capture_start"))
+            if captured:
+                scope["time"] = captured
+                facts.append(
+                    Fact(
+                        fact_type="object_time",
+                        value_type=RequirementValueType.TIME,
+                        value=captured,
+                        scope=scope,
+                        provenance=f"{record.call_id}:{handle}",
+                    )
+                )
+            place = _text(content.get("place"))
+            if not place and isinstance(content.get("place"), Mapping):
+                place = _text(content["place"].get("display_place"))
+            if place:
+                scope["place"] = place
+                facts.append(
+                    Fact(
+                        fact_type="object_place",
+                        value_type=RequirementValueType.PLACE,
+                        value=place,
+                        scope=scope,
+                        provenance=f"{record.call_id}:{handle}",
+                    )
+                )
+            people = content.get("people")
+            if isinstance(people, (list, tuple)):
+                for person in people:
+                    name = _text(person.get("name")) if isinstance(person, Mapping) else _text(person)
+                    if not name:
+                        continue
+                    facts.append(
+                        Fact(
+                            fact_type="object_person",
+                            value_type=RequirementValueType.PERSON,
+                            value=name,
+                            scope={**scope, "person": name},
+                            provenance=f"{record.call_id}:{handle}",
+                        )
+                    )
+            description = " ".join(
+                part
+                for part in (
+                    _text(content.get("caption")),
+                    _text(content.get("detail_caption")),
+                    _text(content.get("short_caption")),
+                    _text(content.get("ocr_text")),
+                    _text(content.get("summary")),
+                )
+                if part
+            )
+            if description:
+                facts.append(
+                    Fact(
+                        fact_type="object_description",
+                        value_type=RequirementValueType.DESCRIPTION,
+                        value=description,
+                        scope=scope,
+                        provenance=f"{record.call_id}:{handle}",
+                        confidence=1.0,
+                    )
+                )
+        return facts
+    # 历史 trace 兼容：旧回合只有 preview。
     preview = visible.get("preview")
     if not isinstance(preview, (list, tuple)):
         return facts
@@ -265,7 +357,17 @@ def _structured_fact(record: ToolCallRecord) -> list[Fact]:
 def _inspection_facts(record: ToolCallRecord) -> list[Fact]:
     visible = record.model_visible
     facts: list[Fact] = []
-    description = _text(visible.get("observation"))
+    result = visible.get("result")
+    certainty = _text(visible.get("certainty"))
+    if isinstance(result, Mapping):
+        description = " ".join(
+            _text(result.get(key))
+            for key in ("observation", "answer", "description", "text", "ocr_text", "visible_text")
+            if _text(result.get(key))
+        )
+        certainty = certainty or _text(result.get("certainty"))
+    else:
+        description = _text(result) or _text(visible.get("observation"))
     if description:
         facts.append(
             Fact(
@@ -273,7 +375,7 @@ def _inspection_facts(record: ToolCallRecord) -> list[Fact]:
                 value_type=RequirementValueType.DESCRIPTION,
                 value=description,
                 provenance=record.call_id,
-                confidence=1.0 if _text(visible.get("certainty")) == "supported" else 0.6,
+                confidence=1.0 if certainty == "supported" else 0.6,
             )
         )
     people = visible.get("photo_identities")
@@ -385,6 +487,122 @@ def _profile_facts(record: ToolCallRecord) -> list[Fact]:
     return facts
 
 
+def _read_memory_facts(record: ToolCallRecord) -> list[Fact]:
+    """``read_memory`` 的新契约：payload 自带字段、成员与来源。
+
+    与 search 一样，已有字段直接形成带信任状态的证据；只有真正的 ``inspect_asset``
+    才产生 ``visual_observation``。
+    """
+    payload = record.observation.get("payload")
+    if not isinstance(payload, Mapping):
+        payload = record.model_visible.get("content")
+    if not isinstance(payload, Mapping):
+        return []
+    facts: list[Fact] = []
+    handle = _text(record.observation.get("ref", {}).get("object_id")) if isinstance(
+        record.observation.get("ref"), Mapping
+    ) else ""
+    returned = record.observation.get("returned_asset_ids")
+    if isinstance(returned, (list, tuple)) and returned:
+        facts.append(
+            Fact(
+                fact_type="read_member_media_set",
+                value_type=RequirementValueType.MEDIA_SET,
+                value=tuple(str(item) for item in returned),
+                provenance=record.call_id,
+                coverage=1.0,
+            )
+        )
+    captured = _text(payload.get("captured_at"))
+    if captured:
+        facts.append(
+            Fact(
+                fact_type="read_time",
+                value_type=RequirementValueType.TIME,
+                value=captured,
+                scope={"time": captured},
+                provenance=f"{record.call_id}:{handle}",
+            )
+        )
+    place = payload.get("place")
+    place_text = (
+        _text(place.get("display_place"))
+        if isinstance(place, Mapping)
+        else _text(place)
+    )
+    if not place_text and isinstance(payload.get("captured_location"), str):
+        place_text = _text(payload.get("captured_location"))
+    if place_text:
+        facts.append(
+            Fact(
+                fact_type="read_place",
+                value_type=RequirementValueType.PLACE,
+                value=place_text,
+                scope={"place": place_text},
+                provenance=f"{record.call_id}:{handle}",
+            )
+        )
+    observation = payload.get("observation")
+    description = ""
+    if isinstance(observation, Mapping):
+        description = " ".join(
+            part
+            for part in (
+                _text(observation.get("caption")),
+                _text(observation.get("detail_caption")),
+                _text(observation.get("short_caption")),
+                _text(observation.get("ocr_text")),
+            )
+            if part
+        )
+    if not description:
+        description = " ".join(
+            part
+            for part in (
+                _text(payload.get("caption")),
+                _text(payload.get("summary")),
+                _text(payload.get("short_summary")),
+            )
+            if part
+        )
+    if description:
+        facts.append(
+            Fact(
+                fact_type="read_description",
+                value_type=RequirementValueType.DESCRIPTION,
+                value=description,
+                provenance=f"{record.call_id}:{handle}",
+                confidence=1.0,
+            )
+        )
+    ocr_text = _text(observation.get("ocr_text")) if isinstance(observation, Mapping) else ""
+    if ocr_text:
+        facts.append(
+            Fact(
+                fact_type="visible_text",
+                value_type=RequirementValueType.DESCRIPTION,
+                value=ocr_text,
+                provenance=f"{record.call_id}:{handle}",
+                confidence=1.0,
+            )
+        )
+    for row in payload.get("people", ()) if isinstance(payload.get("people"), (list, tuple)) else ():
+        if not isinstance(row, Mapping):
+            continue
+        name = _text(row.get("name"))
+        if name:
+            facts.append(
+                Fact(
+                    fact_type="read_person",
+                    value_type=RequirementValueType.PERSON,
+                    value=name,
+                    scope={"person": name},
+                    provenance=f"{record.call_id}:{handle}",
+                )
+            )
+    return facts
+
+
 def facts_from_state(state: TaskState) -> tuple[Fact, ...]:
     """把成功的工具记录投影成 facts。失败/被拒的记录不产事实。
 
@@ -397,9 +615,11 @@ def facts_from_state(state: TaskState) -> tuple[Fact, ...]:
             continue
         if record.tool in {"search_memories", "get_result_page"}:
             facts.extend(_retrieval_facts(record))
+        elif record.tool == "read_memory":
+            facts.extend(_read_memory_facts(record))
         elif record.tool == "query_memory_facts":
             facts.extend(_structured_fact(record))
-        elif record.tool == "inspect_photo":
+        elif record.tool in {"inspect_photo", "inspect_asset"}:
             facts.extend(_inspection_facts(record))
         elif record.tool in {"read_photo_text", "read_source_text"}:
             facts.extend(_text_facts(record))
@@ -486,6 +706,22 @@ def bind_requirement(requirement: EvidenceRequirement, facts: Sequence[Fact]) ->
             typed = [fact for fact in typed if fact.fact_type == "retrieval_media_set"]
         typed = [fact for fact in typed if isinstance(fact.value, (list, tuple, set)) and len(fact.value) > 0]
     if not typed:
+        # 图内文字的「答案值」要从读到的文本里提取，纯代码绑定层无法核验；
+        # 只要确实读到了文本，就记 unknown（与 source_text 同理），而不是 unsupported。
+        if requirement.evidence_type is EvidenceType.VISIBLE_TEXT:
+            text_calls = tuple(
+                fact.provenance
+                for fact in facts
+                if fact.fact_type in {"visible_text", "source_text"}
+            )
+            if text_calls:
+                return RequirementBinding(
+                    requirement.id,
+                    BindingVerdict.UNKNOWN,
+                    "已读取图内文字，具体答案需结合原文核验",
+                    text_calls,
+                    requirement.value_type.value,
+                )
         return RequirementBinding(
             requirement.id,
             BindingVerdict.UNSUPPORTED,

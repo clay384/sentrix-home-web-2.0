@@ -71,7 +71,13 @@ MIN_REQUIREMENTS = 1
 _DECLARATION_PROMPT = """你正在规划家庭记忆任务。只返回一个 JSON 对象，不要解释，不要 Markdown 代码块围栏。
 
 字段由 schema 固定；每条 requirement 的 predicate 写这条需求要查的具体谓词
-（如 拍摄地点、花费金额）。
+（如 拍摄地点、花费金额）。顶层必须包含 action 与 declaration 两个字段：action 只能是
+declare 或 revise；declaration 必须包含 goal、requirements、initial_search。每条 requirement
+必须同时写 id、evidence_type、description、predicate、value_type、scope、required，缺一不可；
+description 与 predicate 都不能为空，required 必须是布尔值 true/false。
+
+示例只示意字段形状，内容不要照抄：
+{{"action":"declare","declaration":{{"goal":"确认婚礼举办地点","requirements":[{{"id":"req_1","evidence_type":"photo_set","description":"婚礼仪式照片","predicate":"婚礼仪式","value_type":"media_set","scope":{{"event":"婚礼仪式"}},"required":true}},{{"id":"req_2","evidence_type":"delivered_photo","description":"交付找到的婚礼照片","predicate":"婚礼仪式","value_type":"media_set","scope":{{"event":"婚礼仪式"}},"required":true}}],"initial_search":{{"query":"婚礼 仪式 地点","granularity":"asset","limit":20}}}}}}
 
 evidence_type 只能来自系统注册表，不得创造新类型：
 {evidence_types}
@@ -100,7 +106,9 @@ person 只填所问事实的主体或要求出镜的人，保留原姓名或别�
 任何字段都禁止输出 <...> 占位符；scope 里禁止写“未知”“unknown”“n/a”。
 
 另外在 declaration.initial_search 里给出**可空的首搜**（与正式检索同义）：
-- 需要先找照片/事件时填 query（用户问题里的实词）与 granularity（event 或 asset）；不需要首搜时 query 填空串。
+- 需要先找照片/事件时填 query（用户问题里的实词）与 granularity；不需要首搜时 query 填空串。
+- 首搜目标是**具体照片、图中文字、菜单/招牌、某张图的细节或物体**时，granularity=asset；问**一段经历/事件**的时间、地点、成员或整体时用 event。
+- query 用简体中文实词（人名、地名等专名可保留原文）；记忆描述是中文，英文查询会失配。
 - 首搜参数无效不会丢掉已声明的需求，主 Agent 会自行修正；不要把“打算检索”写成一条证据需求。
 - 首搜只执行一次；之后主 Agent 仍可补查、改词或换粒度。
 
@@ -170,6 +178,36 @@ _TYPE_ALIASES: Mapping[str, str] = {
     "transcript": EvidenceType.SPOKEN_CONTENT.value,
     "audio_transcript": EvidenceType.SPOKEN_CONTENT.value,
     "spoken_content": EvidenceType.SPOKEN_CONTENT.value,
+}
+
+# 小模型在没有 JSON Schema 约束的端点上会把 value_type 写成近义词。这里只做词表归一，
+# 不替模型推断未给出的值：认不出来的仍交给 parse_declaration 报 invalid_requirement。
+_VALUE_ALIASES: Mapping[str, str] = {
+    "number": "value",
+    "numeric": "value",
+    "integer": "value",
+    "float": "value",
+    "string": "value",
+    "text": "value",
+    "date": "time",
+    "datetime": "time",
+    "year": "time",
+    "location": "place",
+    "address": "place",
+    "where": "place",
+    "photos": "media_set",
+    "photo": "media_set",
+    "images": "media_set",
+    "image": "media_set",
+    "media": "media_set",
+    "money": "amount",
+    "cost": "amount",
+    "price": "amount",
+    "quantity": "count",
+    "qty": "count",
+    "bool": "boolean",
+    "name": "person",
+    "person_name": "person",
 }
 
 _HEX_DIGITS = re.compile(r"^[0-9a-f]+$")
@@ -403,7 +441,7 @@ def normalize_payload(payload: Mapping[str, Any], *, scope_id: str, default_goal
 
     decl = data.get("declaration")
     if not isinstance(decl, dict):
-        if data.get("action") == "declare" and ("requirements" in data or "needs" in data):
+        if "requirements" in data or "needs" in data:
             decl = dict(data)
             data = {"action": "declare", "declaration": decl}
         else:
@@ -411,6 +449,10 @@ def normalize_payload(payload: Mapping[str, Any], *, scope_id: str, default_goal
     else:
         decl = dict(decl)
         data["declaration"] = decl
+        # 云端端点的 json_object 模式不保证执行 schema：模型经常只给 declaration，
+        # 漏掉顶层 action。声明对象存在就说明它的意图是 declare，补回来不改变语义。
+        if data.get("action") not in {"declare", "revise"}:
+            data["action"] = "declare"
 
     if not decl.get("scope_id"):
         decl["scope_id"] = scope_id
@@ -418,6 +460,7 @@ def normalize_payload(payload: Mapping[str, Any], *, scope_id: str, default_goal
         decl["goal"] = default_goal
 
     raw_requirements = decl.get("requirements") or decl.get("needs") or []
+    default_scope = decl.get("scope") if isinstance(decl.get("scope"), Mapping) else {}
     normalized: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for index, item in enumerate(raw_requirements if isinstance(raw_requirements, list) else []):
@@ -440,8 +483,17 @@ def normalize_payload(payload: Mapping[str, Any], *, scope_id: str, default_goal
         elif isinstance(item, Mapping):
             evidence_type = str(item.get("evidence_type") or item.get("type") or "photo_set").strip()
             evidence_type = _TYPE_ALIASES.get(evidence_type.lower(), evidence_type)
-            description = str(item.get("description") or item.get("desc") or "")
+            description = str(
+                item.get("description") or item.get("desc") or item.get("constraint") or ""
+            )
             value_type = str(item.get("value_type") or "").strip()
+            value_type = _VALUE_ALIASES.get(value_type.lower(), value_type)
+            predicate = str(item.get("predicate") or "").strip() or description
+            required = item.get("required", True)
+            if isinstance(required, str) and required.strip().lower() in {"true", "false"}:
+                required = required.strip().lower() == "true"
+            item_scope = item.get("scope")
+            scope_value = item_scope if isinstance(item_scope, Mapping) and item_scope else default_scope
             fingerprint = (evidence_type, value_type, description)
             if fingerprint in seen:
                 continue
@@ -454,10 +506,10 @@ def normalize_payload(payload: Mapping[str, Any], *, scope_id: str, default_goal
                     # **不要在这里 ``bool()``。** ``None``/字符串会被悄悄变成
                     # ``False``/``True``，而 schema 要的是显式布尔；归一阶段保留原值，
                     # 由 ``parse_declaration`` 判非法并触发一次纠正。
-                    "required": item.get("required", True),
-                    "predicate": str(item.get("predicate") or ""),
+                    "required": required,
+                    "predicate": predicate,
                     "value_type": value_type,
-                    "scope": item.get("scope", {}),
+                    "scope": scope_value,
                 }
             )
     decl["requirements"] = normalized

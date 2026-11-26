@@ -48,6 +48,8 @@ class VisualSearchRequest:
     # None = 跨全部相册，理由同 `EvidenceRequest.scope_id`。
     scope_id: str | None = None
     limit: int = 20
+    #: 硬条件算出的资产资格；视觉空间的 ``source_id`` 就是 asset_id，可下推到索引/权威存储。
+    eligible_asset_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +162,7 @@ class RetrieveVisual:
                         limit=fetch,
                         scope_id=request.scope_id,
                         model_name=self._embedder.model_id,
+                        source_ids=request.eligible_asset_ids,
                     )
                 except VectorIndexUnavailable as error:
                     # status()/count() 与 search() 之间索引掉了（例如另一个进程
@@ -175,6 +178,7 @@ class RetrieveVisual:
             limit=fetch,
             scope_id=request.scope_id,
             model_name=self._embedder.model_id,
+            source_ids=request.eligible_asset_ids,
         )
         return hits, "sqlite_exact", True, reason or "index_unavailable"
 

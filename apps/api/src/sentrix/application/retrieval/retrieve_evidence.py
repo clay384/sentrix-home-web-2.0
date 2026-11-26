@@ -117,6 +117,9 @@ class EvidenceRequest:
     person: tuple[str, ...] = ()
     # A resolved identity is a hard condition across every retrieval channel.
     linked_person_assets: tuple[str, ...] | None = None
+    #: 编译阶段算出的**硬条件资格集合**。它在每个通道取 top-k 之前生效；融合后的
+    #: 过滤只能删掉不合格项，补不回被挤掉的合格候选。
+    eligible_asset_ids: frozenset[str] | None = None
     excluded_scopes: frozenset[str] = frozenset()
     # 结构化条件（时间 / 媒体 / 地点 / 人物）。**与上面几个字段不是一回事**：
     # 那几个是传给通道的**召回前筛**，它们影响「召回什么」，不保证结果满足条件；
@@ -493,6 +496,12 @@ class RetrieveEvidence:
         recall_limit = limit * RECALL_OVERSAMPLE_FACTOR
         person_assets = request.linked_person_assets
         eligible = frozenset(person_assets) if person_assets is not None else None
+        if request.eligible_asset_ids is not None:
+            eligible = (
+                request.eligible_asset_ids
+                if eligible is None
+                else eligible & request.eligible_asset_ids
+            )
         visibility: dict[str, bool] = {}
 
         def included(asset_id: str) -> bool:
@@ -561,7 +570,10 @@ class RetrieveEvidence:
         def person_hits() -> Sequence[CandidateHit]:
             if person_assets is None:
                 return self._entity.execute(
-                    people=request.person, scope_id=request.scope_id, limit=recall_limit
+                    people=request.person,
+                    scope_id=request.scope_id,
+                    limit=recall_limit,
+                    eligible_asset_ids=eligible,
                 )
             candidates = person_assets[:recall_limit]
             if self._conditions is not None and request.conditions:
@@ -594,7 +606,12 @@ class RetrieveEvidence:
 
         def run_visual() -> tuple[Sequence[CandidateHit], str, bool, str]:
             result = self._visual.execute(
-                VisualSearchRequest(text=text, scope_id=request.scope_id, limit=recall_limit)
+                VisualSearchRequest(
+                    text=text,
+                    scope_id=request.scope_id,
+                    limit=recall_limit,
+                    eligible_asset_ids=eligible,
+                )
             )
             visual_box.append(result)
             return _visual_candidates_health(result)
@@ -611,6 +628,7 @@ class RetrieveEvidence:
                         media_types=request.media_types,
                         negated_media=request.negated_media,
                         place=request.place,
+                        eligible_asset_ids=eligible,
                     )
                 ),
             ),
@@ -625,7 +643,12 @@ class RetrieveEvidence:
             LEXICAL_CHANNEL: record(
                 LEXICAL_CHANNEL,
                 lambda: plain(
-                    self._lexical.execute(whole_query=text, scope_id=request.scope_id, limit=recall_limit)
+                    self._lexical.execute(
+                        whole_query=text,
+                        scope_id=request.scope_id,
+                        limit=recall_limit,
+                        eligible_asset_ids=eligible,
+                    )
                 ),
             ),
             # 两个向量通道把后端的健康度一路带上来（``backend`` / ``degraded``）——
@@ -641,7 +664,12 @@ class RetrieveEvidence:
                 TEXT_CHANNEL,
                 lambda: _text_candidates_health(
                     self._text.execute(
-                        TextSearchRequest(text=text, scope_id=request.scope_id, limit=recall_limit)
+                        TextSearchRequest(
+                            text=text,
+                            scope_id=request.scope_id,
+                            limit=recall_limit,
+                            eligible_asset_ids=eligible,
+                        )
                     )
                 ),
             ),

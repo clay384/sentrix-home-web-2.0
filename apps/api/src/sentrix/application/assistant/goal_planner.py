@@ -218,6 +218,10 @@ class GoalPlanner:
                     debug_calls=tuple(debug_calls),
                 )
             call["output_format_error"] = reason
+            log.warning(
+                "planner output rejected: scope=%s attempt=%s reason=%s raw=%.4000s",
+                scope_id, attempt + 1, reason, str(last_raw or ""),
+            )
             last_reason = reason
             if attempt + 1 >= self.max_attempts:
                 break

@@ -15,6 +15,7 @@ from sentrix.application.assistant.run_turn import RunTurn
 from sentrix.application.assistant.tool_reads import MemoryReadTools
 from sentrix.application.assistant.tools import AssistantToolbox, ToolLimits
 from sentrix.application.memories.search_events import SearchEventDocuments
+from sentrix.application.retrieval.compile_memory_query import MemoryQueryCompiler
 from sentrix.application.retrieval.evaluate_conditions import EvaluateConditions
 from sentrix.application.retrieval.retrieve_entity import RetrieveEntity
 from sentrix.application.retrieval.retrieve_evidence import RetrieveEvidence
@@ -163,12 +164,22 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
             documents=container.event_documents,
             embedder=container.text_embedder,
             index=container.vector_index,
-            vectors=container.text_vector_repository,
+            # 事件文档向量写在 ``memory_vectors``（IndexEventDocument 的写入目标）；
+            # 接 ``text_vector_repository`` 会让这一路永远查不到。
+            vectors=container.vector_repository,
         ),
-        people=container.person_directory,
-        faces=container.face_repository,
         views=views,
         versions=container.scope_versions,
+        compiler=MemoryQueryCompiler(
+            assets=container.asset_repository,
+            observations=container.observation_repository,
+            events=container.event_documents,
+            places=container.asset_place_repository,
+            aliases=container.place_aliases,
+            people=container.person_directory,
+            faces=container.face_repository,
+        ),
+        assets=container.asset_repository,
     )
     reads = MemoryReadTools(
         search=search_memories,

@@ -102,9 +102,34 @@ class LexicalIndex(Protocol):
 class LexicalSearch(Protocol):
     """词法投影的读取侧。``token_hits`` 是 ``asset_id → 命中 token 数``。"""
 
-    def search_fts(self, query: str, *, scope_id: str | None, limit: int) -> Sequence[tuple[str, int]]: ...
+    def search_fts(
+        self,
+        query: str,
+        *,
+        scope_id: str | None,
+        limit: int,
+        eligible_asset_ids: frozenset[str] | None = None,
+    ) -> Sequence[tuple[str, int]]: ...
 
-    def exact_assets(self, whole_query: str, *, scope_id: str | None) -> frozenset[str]: ...
+    def exact_assets(self, whole_query: str, *, scope_id: str | None) -> frozenset[str]:
+        """整串 ``normalized_value`` 相等。**只作词法排序的私有加分**，不是公开 exact。"""
+        ...
+
+    def search_terms_substring(
+        self,
+        query: str,
+        *,
+        scope_id: str | None,
+        field_types: Sequence[str],
+        limit: int,
+        eligible_asset_ids: frozenset[str] | None = None,
+    ) -> Sequence[tuple[str, str, str]]:
+        """规范化后的**字面子串**匹配，返回 ``(asset_id, field_type, value)``。
+
+        这是公开 ``match=exact`` 的真实实现。旧 ``exact_assets`` 的整串相等继续保留，
+        但它不能冒充用户可见的 exact。
+        """
+        ...
 
     def assets_for_person(self, name: str, *, scope_id: str | None) -> frozenset[str]:
         """含这个人的 asset 集合，读 ``observation_search_terms`` 的 ``person_bridge`` 行。
@@ -179,9 +204,21 @@ class VectorRepository(Protocol):
         limit: int,
         scope_id: str | None = None,
         model_name: str | None = None,
-    ) -> Sequence[VectorHit]: ...
+        source_ids: frozenset[str] | None = None,
+    ) -> Sequence[VectorHit]:
+        """权威存储上的精确检索。
 
-    def count(self, *, space: str, model_name: str | None = None) -> int: ...
+        ``source_ids`` 是硬条件资格集合；提供时必须在**取 top-k 之前**过滤，
+        否则资格内的旧候选会被资格外的头部挤掉。视觉空间的 ``source_id`` 就是
+        asset_id；文本空间的是 observation_id，调用方不得直接复用资产资格。
+        """
+        ...
+
+    def count(
+        self, *, space: str, model_name: str | None = None, scope_id: str | None = None
+    ) -> int:
+        """按 (space, 可选 model, 可选 scope) 计数。"""
+        ...
 
 
 class VectorIndexUnavailable(RuntimeError):
@@ -213,9 +250,14 @@ class VectorIndex(Protocol):
         limit: int,
         scope_id: str | None = None,
         model_name: str | None = None,
-    ) -> Sequence[VectorHit]: ...
+        source_ids: frozenset[str] | None = None,
+    ) -> Sequence[VectorHit]:
+        """派生索引检索；``source_ids`` 在索引侧用 payload 过滤，不拼 SQL。"""
+        ...
 
-    def count(self, *, space: str, model_name: str | None = None) -> int: ...
+    def count(
+        self, *, space: str, model_name: str | None = None, scope_id: str | None = None
+    ) -> int: ...
 
     def status(self) -> VectorIndexStatus: ...
 
