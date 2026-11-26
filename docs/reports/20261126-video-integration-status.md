@@ -26,7 +26,7 @@
 | P4 | 已提交 | image/video 统一搜索、资格编译、单榜融合、续页代际、capability_normalized_rrf |
 | P5 | 已提交 | 一个 Agent/提示词、视频引用/交付、证据来源类型、图片预精简口径保持不变 |
 | P6 | 已提交 | 删除/重处理/投影清理、scope 代际、模型调用账本 |
-| P7 | 实施中 | PhotoBench typed 媒体映射、前端最小适配 |
+| P7 | 已提交/已部署 8775 | PhotoBench typed 媒体映射、前端最小适配 |
 | P8 | 已提交 | prepare/run/inventory CLI、matrix 配置、memory_snapshot 原生路径 |
 | P9 | 已提交 | 12 机制冒烟用例、run_video_agent_smoke、ATM 比较脚本 |
 
@@ -53,7 +53,8 @@
 
 ## 全量构建
 
-- 已启动剩余 521 个视频（`process --selection remaining --resume`），后台运行。
+- 已启动剩余 521 个视频（`process --selection remaining --resume`），后台运行；
+  20:52 已完成 45 个、失败 0，图片基线 1881 个文档仍全部 active。
 - 监控：`/tmp/video_build_monitor.log`，每 5 分钟记录完成数、视频状态、
   active docs 以及 1881 个图片基线文档是否仍 active。
 - 构建完成后：运行 `inventory --phase full`、重建 `memory_source_search`、
