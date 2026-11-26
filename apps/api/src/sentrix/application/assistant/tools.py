@@ -374,6 +374,9 @@ class AssistantToolbox:
                     rejected.append(handle)
                     continue
                 if entry.source_kind in {VIDEO_GROUP, VIDEO_SCENE}:
+                    start, end = self._video_event_seconds(
+                        entry.source_kind, entry.native_locator
+                    )
                     attachments.append(
                         Attachment(
                             handle=handle,
@@ -386,6 +389,8 @@ class AssistantToolbox:
                             ),
                             source_kind=entry.source_kind,
                             root_asset_id=entry.root_asset_id,
+                            source_start_sec=start,
+                            source_end_sec=end,
                         )
                     )
                     continue
@@ -527,6 +532,7 @@ class AssistantToolbox:
             if source_kind in {VIDEO_GROUP, VIDEO_SCENE}:
                 if ref.stale:
                     return None
+                start, end = self._video_event_seconds(source_kind, ref.native_locator)
                 return Attachment(
                     handle=handle,
                     object_kind="event",
@@ -538,6 +544,8 @@ class AssistantToolbox:
                     ),
                     source_kind=source_kind,
                     root_asset_id=ref.root_asset_id,
+                    source_start_sec=start,
+                    source_end_sec=end,
                 )
             if ref.stale or not ref.document_id:
                 return None
@@ -564,6 +572,30 @@ class AssistantToolbox:
             source_kind=source_kind,
             root_asset_id=ref.root_asset_id,
         )
+
+    @staticmethod
+    def _video_event_seconds(
+        source_kind: str, locator: Mapping[str, object] | None
+    ) -> tuple[float | None, float | None]:
+        """视频组/场景的源视频定位秒数；``0`` 是合法起点，不能用 ``or`` 丢掉。"""
+        if not isinstance(locator, Mapping):
+            return None, None
+        if source_kind == VIDEO_GROUP:
+            start_key, end_key = "first_frame_sec", "last_frame_sec"
+        elif source_kind == VIDEO_SCENE:
+            start_key, end_key = "source_start_sec", "source_end_sec"
+        else:
+            return None, None
+
+        def seconds(value: object) -> float | None:
+            if value is None or value == "":
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        return seconds(locator.get(start_key)), seconds(locator.get(end_key))
 
     @staticmethod
     def _asset_source_kind(asset: Asset, declared: str = "") -> str:

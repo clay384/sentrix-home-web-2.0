@@ -28,6 +28,15 @@ type Subscription = {
   stopRequested: boolean;
 };
 
+/**
+ * 终态载荷原样保留附件：`source_kind` / `root_asset_id` / `source_start_sec` /
+ * `source_end_sec` 是视频定位的唯一来源，SSE 与轮询两条路都不能在这里丢掉。
+ * 旧轨迹没有这些键时也不会被补造。
+ */
+function keepNativeAttachments(payload: AssistantCompleteEvent): AssistantCompleteEvent {
+  return payload.attachments === undefined ? { ...payload, attachments: [] } : payload;
+}
+
 const submissions = new Map<string, Submission>();
 
 /** A route change during the POST must not race the next view's history read. */
@@ -95,7 +104,7 @@ export function useTurnStream() {
     const finish = (payload: AssistantCompleteEvent) => {
       if (!isCurrent()) return;
       detach();
-      setResult(payload);
+      setResult(keepNativeAttachments(payload));
       setCancelled(payload.status === "cancelled");
       setStopping(false);
       setBusy(false);

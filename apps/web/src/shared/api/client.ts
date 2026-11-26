@@ -397,6 +397,16 @@ export interface AssistantAttachment {
   source_id?: string;
   title?: string;
   source_timestamp?: string;
+  /** 原生来源：图片事件/原图、视频组/场景/原视频/关键帧共用。 */
+  source_kind?: string;
+  /** 视频组/场景/关键帧/原视频都指向同一个源视频 root。 */
+  root_asset_id?: string;
+  /**
+   * 源视频秒数。**不是文本文档的 offset**；关键帧/组/场景用它把播放器定位到
+   * 真实命中位置，0 秒是合法值。
+   */
+  source_start_sec?: number | null;
+  source_end_sec?: number | null;
   excerpt?: string;
 }
 
@@ -417,6 +427,10 @@ export interface AssistantCompleteEvent {
   answer: string;
   attachments: AssistantAttachment[];
   requirements: AssistantRequirement[];
+  /** 检索交给模型的候选资产 id（与交付集分开，不是模型实际交付的那批）。 */
+  retrieved_candidates?: string[];
+  /** 回合级执行事实；原生候选/引用的投影在 trace 里，不塞进进度流。 */
+  trace?: Record<string, unknown>;
   error: string;
 }
 

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import {
+  assetPosterUrl,
+  assetPreviewUrl,
   deliveredPhotoThumbUrl,
   deliveredPhotoUrl,
   getConversation,
@@ -105,6 +107,23 @@ function replayExchanges(
  * ``scopeId`` **只用于拼结果集照片的授权 URL**（端点要求 scope 匹配）；会话的创建与
  * 切换仍然在 AssistantPage，面板不参与 scope 决策。
  */
+/**
+ * 交付附件的视频定位。视频组/场景/关键帧都指向 `root_asset_id`，用真实
+ * `source_start_sec` 定位；`0` 是合法起点，所以只能用 `??` 不能用 `||`。
+ * 没有 root 时不猜，交给调用方如实显示「无法定位」。
+ */
+function attachmentVideoPosition(photo: AssistantAttachment): { assetId: string; startSec: number | null } | null {
+  const root = photo.root_asset_id ?? "";
+  const sourceKind = photo.source_kind ?? "";
+  if (sourceKind.startsWith("video_")) {
+    return root === "" ? null : { assetId: root, startSec: photo.source_start_sec ?? null };
+  }
+  if (photo.media_type === "video" && (photo.asset_id ?? "") !== "") {
+    return { assetId: photo.asset_id ?? "", startSec: photo.source_start_sec ?? null };
+  }
+  return null;
+}
+
 export function AssistantPanel({
   conversationId,
   scopeId,
@@ -508,48 +527,76 @@ export function AssistantPanel({
               ) : null}
               {exchange.attachments.length > 0 ? (
                 <ul className="assistant-photos">
-                  {exchange.attachments.map((photo) => (
-                    <li key={photo.handle}>
-                      {photo.object_kind === "event" ? (
+                  {exchange.attachments.map((photo) => {
+                    const video = attachmentVideoPosition(photo);
+                    if (video !== null) {
+                      const { assetId, startSec } = video;
+                      return (
+                        <li key={photo.handle}>
+                          <video
+                            controls
+                            preload="metadata"
+                            playsInline
+                            poster={assetPosterUrl(assetId)}
+                            src={assetPreviewUrl(assetId)}
+                            aria-label={photo.title || "相关视频"}
+                            onLoadedMetadata={(event) => {
+                              if (startSec !== null && Number.isFinite(startSec)) {
+                                event.currentTarget.currentTime = Math.max(0, startSec);
+                              }
+                            }}
+                          />
+                          <small>{photo.title || "视频 · 已定位到命中位置"}</small>
+                        </li>
+                      );
+                    }
+                    return (
+                      <li key={photo.handle}>
+                        {photo.object_kind === "event" ? (
+                          (photo.source_kind ?? "").startsWith("video_") ? (
+                            <p className="note">视频来源暂时无法定位到原片。</p>
+                          ) : (
+                            <button
+                              type="button"
+                              className="assistant-event-open"
+                              onClick={() => setEventDetailId(photo.event_id ?? "")}
+                            >
+                              <strong>{photo.title || "相关事件"}</strong>
+                              <small>查看事件详情与成员</small>
+                            </button>
+                          )
+                        ) : photo.media_type === "text" ? (
+                          <details>
+                            <summary>{photo.title || photo.source_id || photo.file_name}</summary>
+                            <p>{photo.source_type === "email" ? "邮件" : "文档"} · {photo.source_id} · {photo.source_timestamp}</p>
+                            <blockquote style={{ whiteSpace: "pre-wrap" }}>{photo.excerpt}</blockquote>
+                            <a href={deliveredPhotoUrl(photo.asset_id ?? "", photo.file_name ?? "")} target="_blank" rel="noreferrer">查看完整原文</a>
+                          </details>
+                        ) : (
+                          <>
+                        {/* **点图片是放大**，不是新标签打开原文件——后者遇到 HEIC
+                            或不认识的 MIME 会被浏览器直接下载。 */}
                         <button
                           type="button"
-                          className="assistant-event-open"
-                          onClick={() => setEventDetailId(photo.event_id ?? "")}
+                          className="assistant-photo-open"
+                          onClick={() =>
+                            setLightbox({
+                              src: deliveredPhotoUrl(photo.asset_id ?? "", photo.file_name ?? ""),
+                              caption: "相关照片",
+                            })
+                          }
                         >
-                          <strong>{photo.title || "相关事件"}</strong>
-                          <small>查看事件详情与成员</small>
+                          <img
+                            src={deliveredPhotoThumbUrl(photo.asset_id ?? "")}
+                            alt="相关照片"
+                            loading="lazy"
+                          />
                         </button>
-                      ) : photo.media_type === "text" ? (
-                        <details>
-                          <summary>{photo.title || photo.source_id || photo.file_name}</summary>
-                          <p>{photo.source_type === "email" ? "邮件" : "文档"} · {photo.source_id} · {photo.source_timestamp}</p>
-                          <blockquote style={{ whiteSpace: "pre-wrap" }}>{photo.excerpt}</blockquote>
-                          <a href={deliveredPhotoUrl(photo.asset_id ?? "", photo.file_name ?? "")} target="_blank" rel="noreferrer">查看完整原文</a>
-                        </details>
-                      ) : (
-                        <>
-                      {/* **点图片是放大**，不是新标签打开原文件——后者遇到 HEIC
-                          或不认识的 MIME 会被浏览器直接下载。 */}
-                      <button
-                        type="button"
-                        className="assistant-photo-open"
-                        onClick={() =>
-                          setLightbox({
-                            src: deliveredPhotoUrl(photo.asset_id ?? "", photo.file_name ?? ""),
-                            caption: "相关照片",
-                          })
-                        }
-                      >
-                        <img
-                          src={deliveredPhotoThumbUrl(photo.asset_id ?? "")}
-                          alt="相关照片"
-                          loading="lazy"
-                        />
-                      </button>
-                        </>
-                      )}
-                    </li>
-                  ))}
+                          </>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : null}
 

@@ -1,6 +1,8 @@
 import { useState } from "react";
 
 import {
+  assetPosterUrl,
+  assetPreviewUrl,
   resultSetPhotoUrl,
   type AssistantProgressEvent,
 } from "../../shared/api/client";
@@ -25,6 +27,12 @@ export interface ResultSetObjectView {
   objectId: string;
   title: string;
   summary: string;
+  /** 原生来源：image_event_document / video_group / video_scene / video_keyframe … */
+  sourceKind: string;
+  /** 视频组/场景/关键帧都指向同一源视频；原图/图片事件为空。 */
+  rootAssetId: string;
+  /** 源视频定位秒数；0 是合法起点，不用 `||` 丢掉。 */
+  startSec: number | null;
 }
 
 export interface ResultSetView {
@@ -49,6 +57,16 @@ function pageNumber(
   return 1;
 }
 
+function locatorStart(locator: Record<string, unknown> | null): number | null {
+  if (locator === null) return null;
+  // 帧用 timestamp_sec，组用 first_frame_sec，场景用 source_start_sec。
+  for (const key of ["source_start_sec", "first_frame_sec", "timestamp_sec"]) {
+    const value = locator[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
 function objectRows(result: Record<string, unknown>): ResultSetObjectView[] {
   const raw = result.objects;
   if (!Array.isArray(raw)) return [];
@@ -63,6 +81,9 @@ function objectRows(result: Record<string, unknown>): ResultSetObjectView[] {
       objectId: typeof row.object_id === "string" ? row.object_id : "",
       title: typeof row.title === "string" ? row.title : "",
       summary: typeof row.summary === "string" ? row.summary : "",
+      sourceKind: typeof row.source_kind === "string" ? row.source_kind : "",
+      rootAssetId: typeof row.root_asset_id === "string" ? row.root_asset_id : "",
+      startSec: locatorStart(asRecord(row.native_locator)),
     }];
   });
 }
@@ -143,8 +164,33 @@ export function ResultSetWall({
         </small>
       </header>
       <ul className="result-set-thumbs">
-        {view.objects.map((item) =>
-          item.objectKind === "event" ? (
+        {view.objects.map((item) => {
+          // 视频组/场景/关键帧没有可直接打开的图片详情入口；落到源视频的真实定位，
+          // 不为它们伪造 ``/events/{id}``。
+          const isVideo = item.sourceKind.startsWith("video_") && item.rootAssetId !== "";
+          if (isVideo) {
+            const rootAssetId = item.rootAssetId;
+            const startSec = item.startSec;
+            return (
+              <li key={item.handle}>
+                <video
+                  controls
+                  preload="metadata"
+                  playsInline
+                  poster={assetPosterUrl(rootAssetId)}
+                  src={assetPreviewUrl(rootAssetId)}
+                  aria-label={item.title || item.summary || "检索命中的视频"}
+                  onLoadedMetadata={(event) => {
+                    if (startSec !== null && Number.isFinite(startSec)) {
+                      event.currentTarget.currentTime = Math.max(0, startSec);
+                    }
+                  }}
+                />
+                {item.title === "" ? null : <small>{item.title}</small>}
+              </li>
+            );
+          }
+          return item.objectKind === "event" ? (
             <li key={item.handle}>
               <button
                 type="button"
@@ -177,8 +223,8 @@ export function ResultSetWall({
                 />
               </button>
             </li>
-          ),
-        )}
+          );
+        })}
       </ul>
       {view.hasMore ? (
         onNextPage !== undefined ? (

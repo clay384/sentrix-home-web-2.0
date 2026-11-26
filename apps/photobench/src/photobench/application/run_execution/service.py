@@ -69,6 +69,7 @@ from photobench.domain.deploy.ports import (
     BENCHMARK_GATEWAY_URL_ENV,
 )
 from photobench.domain.errors import RequestOutcomeUnknownError
+from photobench.domain.evaluation.contract import MEDIA_MAPPING_VERSION
 from photobench.domain.evaluation.profiles import uses_readable_metadata
 from photobench.domain.evaluation.prompts import evaluation_prompts
 from photobench.domain.evaluation.sources import (
@@ -91,17 +92,23 @@ from photobench.domain.runs.execution import (
     RunCancelledError,
     agent2_trace_from,
     album_media_entries,
+    answer_references,
     debug_steps_from,
+    event_member_expansion,
     import_directories,
     index_assets_by_name,
+    media_mapping_complete,
     modality_metrics,
     normalize_media_refs,
     qa_completion_errors,
     resolve_gt_media,
     resolve_predicted_media,
     retrieved_candidate_asset_ids,
+    retrieved_candidate_refs,
+    retrieved_member_refs,
     safe_slug,
     selected_asset_ids,
+    selected_media_refs,
     summarize_progress,
     traces_from_progress,
 )
@@ -2678,6 +2685,14 @@ class RunExecution:
                     polled = self._await_turn(turn_id, request)
                 last_result = polled.get("result") or {}
                 last_progress = polled.get("public_progress") or []
+                # typed 引用按真实 asset/root 映射；视频组/场景不再因缺 asset_id 被丢掉。
+                selected_refs = selected_media_refs(last_result)
+                selected_media = resolve_predicted_media(selected_refs, assets_by_name)
+                selected_mapping_ok = media_mapping_complete(selected_media)
+                candidate_refs = retrieved_candidate_refs(last_result)
+                candidate_media = resolve_predicted_media(candidate_refs, assets_by_name)
+                member_refs = retrieved_member_refs(last_result)
+                member_media = resolve_predicted_media(member_refs, assets_by_name)
                 turn_records.append(
                     {
                         **{key: turn_definition[key] for key in PASSTHROUGH_FIELDS if key in turn_definition},
@@ -2726,22 +2741,20 @@ class RunExecution:
                         # 2.0 此前**从不写这一格**，于是证据判分一次都没跑过（实测那一轮
                         # 487/487 全是 ``{"score": null, "reason": "not_applicable"}``，
                         # 而实现早就从 1.0 逐段移植齐了）。
-                        "predicted_media": resolve_predicted_media(
-                            selected_asset_ids(last_result), assets_by_name
-                        ),
-                        "media_mapping_complete": all(
-                            i in {str(a.get("id")) for group in assets_by_name.values() for a in group}
-                            for i in selected_asset_ids(last_result)
-                        ),
+                        "selected_media_refs": selected_refs,
+                        "predicted_media": selected_media,
+                        "media_mapping_complete": selected_mapping_ok,
+                        "media_mapping_version": MEDIA_MAPPING_VERSION,
+                        "retrieved_candidate_media": candidate_media,
+                        "retrieved_member_media": member_media,
+                        "retrieved_member_asset_ids": [
+                            ref["asset_id"] for ref in member_refs if ref.get("asset_id")
+                        ],
                         "retrieval_observations": (last_result.get("trace") or {}).get(
                             "retrieval_observations", {}
                         ),
                         "predicted_images": [
-                            entry
-                            for entry in resolve_predicted_media(
-                                selected_asset_ids(last_result), assets_by_name
-                            )
-                            if entry.get("media_type") == "image"
+                            entry for entry in selected_media if entry.get("media_type") == "image"
                         ],
                         # 轨迹**逐条原样**落盘（2.0 的 ProgressEventPayload），
                         # 不做投影：它是 2.0 关于「这一轮怎么走的」的全部记录。
@@ -2774,16 +2787,45 @@ class RunExecution:
                 }
             )
             tool_trace, execution_trace = traces_from_progress(turn_records)
+            last_record = turn_records[-1]
             selected = selected_asset_ids(last_result)
-            predicted_media = resolve_predicted_media(selected, assets_by_name)
+            selected_refs = last_record.get("selected_media_refs") or []
+            predicted_media = last_record.get("predicted_media") or []
+            mapping_complete = last_record.get("media_mapping_complete") is True
             gt_media = resolve_gt_media(gt_refs, assets_by_name, predicted_media)
-            metrics = modality_metrics(gt_refs, predicted_media)
+            metrics = modality_metrics(gt_refs, predicted_media, available=mapping_complete)
             # **候选级指标单独算一份。** ``metrics`` 那一份比的是「交付集 vs GT」——它
             # 回答「模型交对了没有」，回答不了「检索找到没有」。两者分开之后，
             # 「零交付」不再必然等于「零召回」：候选集里有没有 GT 是**检索通道**的分数。
-            candidate_ids = retrieved_candidate_asset_ids(last_result)
-            candidate_media = resolve_predicted_media(candidate_ids, assets_by_name)
-            candidate_metrics = modality_metrics(gt_refs, candidate_media)
+            candidate_media = last_record.get("retrieved_candidate_media") or []
+            # 排名序列必须与候选媒体同一份映射：资产候选保留原 asset id（关键帧
+            # 仍是帧 id，与旧口径一致），视频事件候选换成解析后的 root；解析失败的
+            # 事件保留 event id，让 ``media_ranking`` 明确判 incomplete 而不是假通过。
+            event_roots = {
+                entry["event_id"]: entry["asset_id"]
+                for entry in candidate_media
+                if entry.get("event_id") and entry.get("asset_id")
+            }
+            candidate_ids = [
+                identifier
+                for identifier in dict.fromkeys(
+                    ref.get("asset_id")
+                    or event_roots.get(ref.get("event_id") or "")
+                    or ref.get("event_id")
+                    or ""
+                    for ref in candidate_refs
+                )
+                if identifier
+            ]
+            candidate_complete = media_mapping_complete(candidate_media)
+            candidate_metrics = modality_metrics(gt_refs, candidate_media, available=candidate_complete)
+            # **事件成员展开**是第三层：图片事件/视频组命中后成员被展示，既不是
+            # 直接候选也不是交付。GT 覆盖只用当次返回的成员算，并另存差异。
+            member_media = last_record.get("retrieved_member_media") or []
+            member_complete = media_mapping_complete(member_media)
+            member_metrics = modality_metrics(gt_refs, member_media, available=member_complete)
+            member_expansion = event_member_expansion(last_result)
+            citation_refs = answer_references(last_result)
             selected_keys = {
                 (str(entry.get("media_type")), str(entry.get("file_name"))) for entry in predicted_media
             }
@@ -2811,7 +2853,11 @@ class RunExecution:
                         for call in (turn.get("trace_bundle") or {}).get("model_calls") or []
                     ],
                     "selected_asset_ids": selected,
+                    "selected_media_refs": selected_refs,
                     "attachments": last_result.get("attachments") or [],
+                    # 交付映射是否完整。失败时媒体指标是 ``unavailable`` 而不是假 0。
+                    "media_mapping_complete": mapping_complete,
+                    "media_mapping_version": MEDIA_MAPPING_VERSION,
                     # **检索的排名质量**（1.0 ``image_ranking``）。读侧的
                     # ``ranking_from_item`` 会从 ``retrieved_candidate_media`` 兜底回算，
                     # 但那只对 summary 生效——**逐题详情读的是 item 上这一格**，
@@ -2831,7 +2877,12 @@ class RunExecution:
                         },
                     ),
                     "predicted_media": predicted_media,
-                    "predicted_file_names": sorted(str(entry["file_name"]) for entry in predicted_media),
+                    "predicted_file_names": sorted(
+                        str(entry["file_name"])
+                        for entry in predicted_media
+                        if entry.get("file_name")
+                        and entry.get("mapping_status", "ok") != "unavailable"
+                    ),
                     "gt_media": gt_media,
                     "gt_images": [e for e in gt_media if e["media_type"] == "image"],
                     "delivery_matched_file_names": sorted(
@@ -2848,6 +2899,40 @@ class RunExecution:
                     "candidate_retrieval_recall": candidate_metrics["media"]["recall"],
                     "candidate_retrieval_precision": candidate_metrics["media"]["precision"],
                     "candidate_retrieval_f1": candidate_metrics["media"]["f1"],
+                    # **事件成员展开**与直接候选并列记录，不合并成「召回」。
+                    "retrieved_member_asset_ids": [
+                        ref.get("asset_id") for ref in member_refs if ref.get("asset_id")
+                    ],
+                    "retrieved_member_media": member_media,
+                    "event_member_expansion": member_expansion,
+                    "retrieved_member_retrieval_counts": member_metrics["media"],
+                    "retrieved_member_retrieval_recall": member_metrics["media"]["recall"],
+                    "retrieved_member_retrieval_precision": member_metrics["media"]["precision"],
+                    "retrieved_member_retrieval_f1": member_metrics["media"]["f1"],
+                    # **回答引用**是另一层：只记引用了哪条已返回对象，不等于召回或交付。
+                    "answer_references": citation_refs,
+                    # 映射失败逐条可见；这是诊断，不替换正式评分（正式评分仍看
+                    # ``media_metrics`` 的 available/unavailable）。
+                    "media_mapping_diagnostics": {
+                        "selected": [
+                            entry for entry in predicted_media
+                            if entry.get("mapping_status") == "unavailable"
+                        ],
+                        "candidates": [
+                            entry for entry in candidate_media
+                            if entry.get("mapping_status") == "unavailable"
+                        ],
+                        "members": [
+                            entry for entry in member_media
+                            if entry.get("mapping_status") == "unavailable"
+                        ],
+                    },
+                    "media_layer_counts": {
+                        "recall_candidates": len(candidate_media),
+                        "event_members": len(member_media),
+                        "answer_references": len(citation_refs),
+                        "delivered": len(predicted_media),
+                    },
                     "media_retrieval_counts": metrics["media"],
                     "image_retrieval_counts": metrics["image"],
                     "video_retrieval_counts": metrics["video"],

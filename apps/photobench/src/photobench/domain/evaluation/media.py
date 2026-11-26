@@ -7,28 +7,44 @@ from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from photobench.domain.evaluation.contract import media_set_metrics
+from photobench.domain.evaluation.contract import MEDIA_MAPPING_VERSION, media_set_metrics
 from photobench.domain.evaluation.profiles import stable_media_key
 
 
 def delivered_media_aliases(record: Mapping[str, Any]) -> list[dict[str, str]]:
-    """Resolve recorded handles by asset identity, without guessing from list order."""
+    """Resolve recorded handles by asset/event identity, without guessing from list order."""
     by_asset: dict[str, set[tuple[str, str]]] = {}
+    by_event: dict[str, set[tuple[str, str]]] = {}
     for ref in record.get("predicted_media") or []:
-        if ref.get("asset_id") and ref.get("media_type") in {"image", "video"} and ref.get("media_id"):
-            kind, identifier = stable_media_key(ref).split(":", 1)
-            by_asset.setdefault(str(ref["asset_id"]), set()).add((kind, identifier))
+        if not (ref.get("media_type") in {"image", "video"} and ref.get("media_id")):
+            continue
+        kind, identifier = stable_media_key(ref).split(":", 1)
+        identity = (kind, identifier)
+        for field in ("asset_id", "source_keyframe_asset_id"):
+            if ref.get(field):
+                by_asset.setdefault(str(ref[field]), set()).add(identity)
+        # 视频组/场景没有 asset_id，交付附件用它自己的 event_id 才能对上真实 root。
+        if ref.get("event_id"):
+            by_event.setdefault(str(ref["event_id"]), set()).add(identity)
     aliases: dict[str, set[tuple[str, str]]] = {}
     unresolved: set[str] = set()
     for attachment in record.get("attachments") or []:
-        handle, asset_id = attachment.get("handle"), attachment.get("asset_id")
-        if isinstance(handle, str) and handle.strip() and asset_id is not None:
+        handle, asset_id, event_id = (
+            attachment.get("handle"),
+            attachment.get("asset_id"),
+            attachment.get("event_id"),
+        )
+        if not (isinstance(handle, str) and handle.strip()):
+            continue
+        if asset_id:
             refs = by_asset.get(str(asset_id), set())
-            if not refs:
-                unresolved.add(handle)
-            aliases.setdefault(handle, set()).update(refs)
-        elif isinstance(handle, str):
+        elif event_id:
+            refs = by_event.get(str(event_id), set())
+        else:
+            refs = set()
+        if not refs:
             unresolved.add(handle)
+        aliases.setdefault(handle, set()).update(refs)
     return [
         {"handle": handle, "media_type": kind, "media_id": identifier}
         for handle, refs in aliases.items()
@@ -76,7 +92,14 @@ def tool_media_alias_resolution(
                     if not isinstance(handle, str) or not handle.strip():
                         continue
                     refs = by_name.get(PurePosixPath(str(name or "")).name.casefold(), set())
-                    if len(refs) != 1 or preview.get("source_kind") == "video_keyframe":
+                    # 视频组/场景/帧的预览名不是稳定的媒体身份（帧名映射到源视频、
+                    # 组/场景名可能是标签）；不按名字猜，留给专门的原生映射。
+                    source_kind = str(preview.get("source_kind") or "")
+                    if len(refs) != 1 or source_kind in {
+                        "video_keyframe",
+                        "video_group",
+                        "video_scene",
+                    }:
                         unresolved.add(handle)
                     aliases.setdefault(handle, set()).update(refs)
                     sources.add((content["result_set_id"], handle))
@@ -109,14 +132,37 @@ def media_metrics_for_sets(
     evidence = record.get("retrieval_media_refs", row.get("retrieval_media_refs")) or []
     target = definition.get("target_media_refs", evidence)
     prediction = record.get("predicted_media")
+    mapping_ok = isinstance(prediction, list) and all(
+        item.get("mapping_status", "ok") != "unavailable" for item in prediction
+    )
+    # 只有真的走新映射（typed 记录或显式版本）才打新口径标识；旧答卷保持旧读法。
+    mapping_version = record.get("media_mapping_version") or (
+        MEDIA_MAPPING_VERSION
+        if isinstance(prediction, list)
+        and any(item.get("mapping_status") for item in prediction)
+        else ""
+    )
     return {
-        "delivery": media_set_metrics(
-            target,
-            prediction or [],
-            available=isinstance(prediction, list) and record.get("media_mapping_complete") is True,
+        "delivery": _versioned_metrics(
+            media_set_metrics(
+                target,
+                prediction or [],
+                available=isinstance(prediction, list)
+                and record.get("media_mapping_complete") is True
+                and mapping_ok,
+            ),
+            mapping_version,
         ),
-        "tools": media_set_metrics(evidence, retrieved, available=retrieval_available),
+        "tools": _versioned_metrics(
+            media_set_metrics(evidence, retrieved, available=retrieval_available),
+            mapping_version,
+        ),
     }
+
+
+def _versioned_metrics(metrics: dict[str, Any], version: str) -> dict[str, Any]:
+    """新映射的指标带版本标识；旧答卷没有它时按旧口径读取，不被重算。"""
+    return {**metrics, "mapping_version": version} if version else metrics
 
 
 def saved_media_metrics(row: Mapping[str, Any], item: Mapping[str, Any], index: int) -> dict[str, Any]:

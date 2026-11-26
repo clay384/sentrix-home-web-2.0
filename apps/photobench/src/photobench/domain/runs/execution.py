@@ -41,6 +41,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from photobench.domain.evaluation.contract import MEDIA_MAPPING_VERSION
 from photobench.domain.evaluation.profiles import item_scoring_error
 from photobench.domain.runs.analysis import (
     VIDEO_EXTENSIONS,
@@ -49,6 +50,13 @@ from photobench.domain.runs.analysis import (
     media_key,
     metric_triplet,
 )
+
+#: 原生视频来源。组/场景/关键帧必须按真实 ``root_asset_id`` 落到源视频；
+#: 关键帧另记 ``source_keyframe_asset_id`` 与秒数，不能伪装成普通图片。
+VIDEO_SOURCE_KINDS = frozenset({"video_asset", "video_group", "video_scene", "video_keyframe"})
+VIDEO_EVENT_SOURCE_KINDS = frozenset({"video_group", "video_scene"})
+KEYFRAME_SOURCE_KINDS = frozenset({"video_keyframe"})
+KEYFRAME_DERIVED_KINDS = frozenset({"video_keyframe", "video_keyframe_webp"})
 
 #: 2.0 的 ``POST /api/v1/imports`` 用 ``Path.iterdir()`` **非递归**扫目录
 #: （``application/media/import_album.py:100-102``），所以导入的单位是「一个扁平目录」，
@@ -315,16 +323,330 @@ def retrieved_candidate_asset_ids(turn_result: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-def resolve_predicted_media(
+def selected_media_refs(turn_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """**交付**的 typed 引用：``attachments`` 里能落到一个媒体身份的那些。
+
+    与 ``selected_asset_ids`` 的区别：后者只有 ``asset_id``，于是视频组/场景
+    （``object_kind='event'`` 且没有 ``asset_id``）会被静默丢掉——交付了视频却
+    在指标里算成没交。这里保留真实 ``source_kind`` / ``root_asset_id`` /
+    ``event_id`` / 秒数；图片事件整体交付没有单一媒体身份，保持原有的「不参与
+    媒体集」口径，不把它误标成映射失败。
+    """
+    refs: list[dict[str, Any]] = []
+    for item in turn_result.get("attachments") or []:
+        if not isinstance(item, Mapping):
+            continue
+        source_kind = str(item.get("source_kind") or "")
+        object_kind = str(item.get("object_kind") or "asset")
+        asset_id = str(item.get("asset_id") or "")
+        event_id = str(item.get("event_id") or "")
+        if object_kind == "event" and source_kind not in VIDEO_EVENT_SOURCE_KINDS:
+            # 图片事件是一个事件文档，不是一张可计分的媒体；沿用旧口径跳过。
+            continue
+        if not asset_id and not event_id:
+            continue
+        refs.append(
+            {
+                "handle": str(item.get("handle") or ""),
+                "asset_id": asset_id,
+                "event_id": event_id,
+                "object_kind": object_kind,
+                "media_type": str(item.get("media_type") or ""),
+                "file_name": str(item.get("file_name") or ""),
+                "source_kind": source_kind,
+                "root_asset_id": str(item.get("root_asset_id") or ""),
+                "source_start_sec": item.get("source_start_sec"),
+                "source_end_sec": item.get("source_end_sec"),
+            }
+        )
+    return refs
+
+
+def retrieved_candidate_refs(turn_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """**召回候选**的 typed 引用，来自当次检索真正返回的对象。
+
+    ``trace.candidate_objects`` 是 P7 新增的投影（每个对象带 ``source_kind`` /
+    ``root_asset_id`` / ``native_locator``），**只含最后一次成功检索**，与
+    ``retrieved_candidates`` 同口径。它让视频组/场景命中也能按真实 root 计分，
+    而不是只剩非事件 ``asset_ids``。缺失时回落到既有 ``retrieved_candidates``——
+    老 run 仍是「资产 id 列表」，候选集也不会因为中间多搜一次而变大。
+    """
+    trace = turn_result.get("trace") or {}
+    objects = trace.get("candidate_objects")
+    refs: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    if isinstance(objects, Sequence) and not isinstance(objects, (str, bytes)):
+        for obj in objects:
+            if not isinstance(obj, Mapping):
+                continue
+            object_kind = str(obj.get("object_kind") or "asset")
+            source_kind = str(obj.get("source_kind") or "")
+            if object_kind == "event" and source_kind not in VIDEO_EVENT_SOURCE_KINDS:
+                # 图片事件的成员在 ``member_asset_ids`` 单独记录，不在这里冒充候选媒体。
+                continue
+            object_id = str(obj.get("object_id") or obj.get("asset_id") or "")
+            if not object_id:
+                continue
+            ref = {
+                "asset_id": object_id if object_kind != "event" else "",
+                "event_id": object_id if object_kind == "event" else "",
+                "object_kind": object_kind,
+                "source_kind": source_kind,
+                "root_asset_id": str(obj.get("root_asset_id") or ""),
+                "document_id": str(obj.get("document_id") or ""),
+                "document_revision": obj.get("document_revision"),
+                "read_fingerprint": str(obj.get("read_fingerprint") or ""),
+                "native_locator": dict(obj.get("native_locator") or {})
+                if isinstance(obj.get("native_locator"), Mapping)
+                else {},
+            }
+            key = (ref["asset_id"], ref["event_id"], source_kind, ref["root_asset_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            refs.append(ref)
+    if refs:
+        return refs
+    identifiers = turn_result.get("retrieved_candidates") or []
+    return [{"asset_id": str(item)} for item in identifiers if item]
+
+
+def retrieved_member_refs(turn_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """**事件成员展开**：当次检索命中的事件按真实成员返回的资产。
+
+    这是与「直接候选」并列的一层，不是它的替代：图片事件会把成员图片列进来，
+    视频组/场景的成员是关键帧，解析时再按 ``parent_asset_id`` 落到源视频 root。
+    """
+    observations = (turn_result.get("trace") or {}).get("retrieval_observations") or {}
+    identifiers = observations.get("member_asset_ids")
+    if not isinstance(identifiers, Sequence) or isinstance(identifiers, (str, bytes)):
+        return []
+    return [{"asset_id": str(item)} for item in identifiers if item]
+
+
+def event_member_expansion(turn_result: dict[str, Any]) -> dict[str, Any]:
+    """冻结当次返回的事件成员口径，并显式记录「没有回读当前成员」。
+
+    GT 覆盖只能用这次追问时真的返回/冻结的成员计算；评测时再去读事件的最新成员
+    会把后来的修改补进历史答卷。这里保存当次返回与已读扩展的差异，并写明
+    ``current_members_reread=False``，让读侧知道这是运行快照而不是当前库状态。
+    """
+    observations = (turn_result.get("trace") or {}).get("retrieval_observations") or {}
+    returned = [
+        str(item) for item in observations.get("member_asset_ids") or [] if str(item).strip()
+    ]
+    read = [
+        str(item) for item in observations.get("read_expanded_asset_ids") or [] if str(item).strip()
+    ]
+    returned_set, read_set = set(returned), set(read)
+    return {
+        "basis": "run_returned_members",
+        "returned_member_asset_ids": returned,
+        "read_expanded_asset_ids": read,
+        "read_minus_returned": [item for item in read if item not in returned_set],
+        "returned_minus_read": [item for item in returned if item not in read_set],
+        "current_members_reread": False,
+    }
+
+
+def answer_references(turn_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """**回答引用**的原始记录（result_set_id + handle），与交付/召回分开。
+
+    引用只证明「回答引用了哪条已返回对象」，不证明「检索召回了它」或「已交付给
+    用户」。句柄本身不映射媒体身份，避免在没有结果集上下文时猜。
+    """
+    trace = turn_result.get("trace") or {}
+    raw = trace.get("answer_references")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [dict(item) for item in raw if isinstance(item, Mapping)]
+
+
+def _assets_by_id(assets_by_name: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    return {
+        str(asset["id"]): dict(asset)
+        for assets in assets_by_name.values()
+        for asset in assets
+        if isinstance(asset, Mapping) and asset.get("id")
+    }
+
+
+def _asset_metadata(asset: Mapping[str, Any]) -> Mapping[str, Any]:
+    raw = asset.get("metadata_json")
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def _seconds(value: object) -> float | None:
+    """``0`` 是合法的源视频秒数，不能像 ``value or fallback`` 那样被丢掉。"""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _first_seconds(*values: object) -> float | None:
+    for value in values:
+        parsed = _seconds(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _asset_media_fields(asset: Mapping[str, Any]) -> tuple[str, str, str]:
+    file_name = str(asset.get("file_name") or "")
+    media_type = infer_media_type(file_name, asset.get("media_type") or asset.get("asset_type"))
+    media_id = Path(file_name).stem if media_type == "video" else file_name
+    return file_name, media_type, media_id
+
+
+def _unavailable_media(ref: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    return {
+        "asset_id": str(ref.get("asset_id") or ""),
+        "event_id": str(ref.get("event_id") or ""),
+        "file_name": "",
+        "media_type": str(ref.get("media_type") or ""),
+        "media_id": "",
+        "source_kind": str(ref.get("source_kind") or ""),
+        "root_asset_id": str(ref.get("root_asset_id") or ""),
+        "source_start_sec": _first_seconds(ref.get("source_start_sec")),
+        "source_end_sec": _first_seconds(ref.get("source_end_sec")),
+        "mapping_status": "unavailable",
+        "mapping_reason": reason,
+        "mapping_version": MEDIA_MAPPING_VERSION,
+    }
+
+
+def _typed_media_record(
+    *,
+    asset: Mapping[str, Any],
+    asset_id: str,
+    source_kind: str,
+    root_asset_id: str,
+    event_id: str = "",
+    source_start_sec: float | None = None,
+    source_end_sec: float | None = None,
+    source_keyframe_asset_id: str = "",
+) -> dict[str, Any]:
+    file_name, media_type, media_id = _asset_media_fields(asset)
+    record: dict[str, Any] = {
+        "asset_id": asset_id,
+        "file_name": file_name,
+        "media_type": media_type,
+        "media_id": media_id,
+        "source_kind": source_kind,
+        "root_asset_id": root_asset_id,
+        "mapping_status": "ok",
+        "mapping_version": MEDIA_MAPPING_VERSION,
+    }
+    if event_id:
+        record["event_id"] = event_id
+    if source_start_sec is not None:
+        record["source_start_sec"] = source_start_sec
+    if source_end_sec is not None:
+        record["source_end_sec"] = source_end_sec
+    if source_keyframe_asset_id:
+        # 兼容既有读取器：视频帧仍记具体帧 id，但 ``asset_id`` 是源视频。
+        record["source_keyframe_asset_id"] = source_keyframe_asset_id
+        record["source_timestamp_sec"] = source_start_sec
+    media_url = asset.get("media_url")
+    if isinstance(media_url, str) and media_url:
+        record["media_url"] = media_url
+    return record
+
+
+def _resolve_typed_ref(
+    ref: Mapping[str, Any], assets_by_id: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    source_kind = str(ref.get("source_kind") or "")
+    event_id = str(ref.get("event_id") or "")
+    asset_id = str(ref.get("asset_id") or "")
+    locator = ref.get("native_locator") if isinstance(ref.get("native_locator"), Mapping) else {}
+    root_asset_id = str(ref.get("root_asset_id") or locator.get("video_id") or "")
+    if not root_asset_id and ":group:" in event_id:
+        # 组 id 的稳定格式是 ``<video_id>:group:<n>``（与 P3 解析一致）；
+        # 这是确定性解析，不是从返回顺序里猜。
+        root_asset_id = event_id.rsplit(":group:", 1)[0]
+
+    if not asset_id and (event_id or source_kind in VIDEO_EVENT_SOURCE_KINDS):
+        if source_kind not in VIDEO_EVENT_SOURCE_KINDS:
+            # 没有媒体身份的图片事件文档：不参与媒体集，也不标成失败。
+            return None
+        root = assets_by_id.get(root_asset_id)
+        if root is None:
+            return _unavailable_media(ref, "root_asset_missing")
+        file_name, media_type, _ = _asset_media_fields(root)
+        if media_type != "video":
+            return _unavailable_media(ref, "root_asset_not_video")
+        return _typed_media_record(
+            asset=root,
+            asset_id=root_asset_id,
+            source_kind=source_kind,
+            root_asset_id=root_asset_id,
+            event_id=event_id,
+            source_start_sec=_first_seconds(
+                ref.get("source_start_sec"),
+                locator.get("first_frame_sec"),
+                locator.get("source_start_sec"),
+            ),
+            source_end_sec=_first_seconds(
+                ref.get("source_end_sec"),
+                locator.get("last_frame_sec"),
+                locator.get("source_end_sec"),
+            ),
+        )
+
+    if not asset_id:
+        return None
+    asset = assets_by_id.get(asset_id)
+    if asset is None:
+        return _unavailable_media(ref, "asset_not_found")
+    metadata = _asset_metadata(asset)
+    derived_kind = str(asset.get("derived_kind") or metadata.get("derived_kind") or "")
+    parent_asset_id = str(asset.get("parent_asset_id") or metadata.get("parent_asset_id") or "")
+    is_keyframe = source_kind in KEYFRAME_SOURCE_KINDS or derived_kind in KEYFRAME_DERIVED_KINDS
+    if is_keyframe:
+        root_id = root_asset_id or parent_asset_id
+        root = assets_by_id.get(root_id)
+        if root is not None:
+            _, root_type, _ = _asset_media_fields(root)
+            if root_type == "video":
+                start = _first_seconds(
+                    ref.get("source_start_sec"),
+                    asset.get("source_timestamp_sec"),
+                    metadata.get("source_timestamp_sec"),
+                    locator.get("timestamp_sec"),
+                )
+                return _typed_media_record(
+                    asset=root,
+                    asset_id=root_id,
+                    source_kind=source_kind or "video_keyframe",
+                    root_asset_id=root_id,
+                    source_start_sec=start,
+                    source_end_sec=start,
+                    source_keyframe_asset_id=asset_id,
+                )
+        if source_kind in KEYFRAME_SOURCE_KINDS:
+            return _unavailable_media(ref, "parent_asset_missing")
+        # 只是带 derived_kind 的普通图片且父级不是视频：按图片本身计，保持旧口径。
+    file_name, media_type, media_id = _asset_media_fields(asset)
+    if media_type == "text":
+        return None
+    return _typed_media_record(
+        asset=asset,
+        asset_id=asset_id,
+        source_kind=source_kind or ("video_asset" if media_type == "video" else "image_asset"),
+        root_asset_id=asset_id if media_type == "video" else "",
+        source_start_sec=_first_seconds(ref.get("source_start_sec")),
+        source_end_sec=_first_seconds(ref.get("source_end_sec")),
+    )
+
+
+def _resolve_legacy_asset_ids(
     asset_ids: list[str], assets_by_name: dict[str, list[dict[str, Any]]]
 ) -> list[dict[str, Any]]:
-    """1.0 ``:1129``：asset_id → 带 ``media_type`` / ``file_name`` / ``media_id`` 的记录。
-
-    **视频关键帧回落到父视频那一段照搬**：模型交付的常常是抽出来的关键帧
-    （``derived_kind == "video_keyframe"``），而 GT 标的是那段视频。不回落的后果是
-    同一件事在指标里算成「没召回」。这条是 1.0 的口径（``:1135-1152``），2.0 的
-    ``/videos/{id}/scenes`` 造出来的关键帧同样是 ``video_keyframe``。
-    """
+    """旧调用方式（纯 asset id）保持原输出形状，避免改写历史读侧与既有指标。"""
     assets_by_id = {
         str(asset["id"]): (file_name, asset)
         for file_name, assets in assets_by_name.items()
@@ -337,11 +659,10 @@ def resolve_predicted_media(
         if not match:
             continue
         file_name, asset = match
-        raw_metadata = asset.get("metadata_json")
-        metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
+        metadata = _asset_metadata(asset)
         derived_kind = str(asset.get("derived_kind") or metadata.get("derived_kind") or "")
         parent_asset_id = str(asset.get("parent_asset_id") or metadata.get("parent_asset_id") or "")
-        if derived_kind in {"video_keyframe", "video_keyframe_webp"} and parent_asset_id in assets_by_id:
+        if derived_kind in KEYFRAME_DERIVED_KINDS and parent_asset_id in assets_by_id:
             source_file_name, source_asset = assets_by_id[parent_asset_id]
             source_type = infer_media_type(
                 source_file_name, source_asset.get("media_type") or source_asset.get("asset_type")
@@ -352,8 +673,9 @@ def resolve_predicted_media(
                     "file_name": source_file_name,
                     "media_type": "video",
                     "media_id": Path(source_file_name).stem,
-                    "source_timestamp_sec": asset.get("source_timestamp_sec")
-                    or metadata.get("source_timestamp_sec"),
+                    "source_timestamp_sec": _first_seconds(
+                        asset.get("source_timestamp_sec"), metadata.get("source_timestamp_sec")
+                    ),
                     "source_keyframe_asset_id": str(asset_id),
                 }
                 if source_asset.get("media_url"):
@@ -373,6 +695,69 @@ def resolve_predicted_media(
             media["media_url"] = asset["media_url"]
         resolved.append(media)
     return resolved
+
+
+def resolve_predicted_media(
+    refs: Sequence[str | Mapping[str, Any]],
+    assets_by_name: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """引用 → 媒体记录。**按真实 id/root 映射，不按返回列表顺序猜。**
+
+    - 纯字符串（旧调用：chat 投影、typed scoring）走旧口径，输出形状不变；
+    - typed 引用（交付附件、候选对象、事件成员）记录 ``source_kind`` /
+      ``root_asset_id`` / ``event_id`` / 源视频秒数。视频帧落到父视频；组/场景
+      按其真实 ``root_asset_id`` 落到源视频；源视频定位 0 秒保留为 0；
+    - 映射失败返回 ``mapping_status='unavailable'``，不产生可计分的假媒体键。
+    """
+    if all(isinstance(ref, str) for ref in refs):
+        return _resolve_legacy_asset_ids([str(ref) for ref in refs], assets_by_name)
+    assets_by_id = _assets_by_id(assets_by_name)
+    resolved: list[dict[str, Any]] = []
+    seen: set[tuple[object, ...]] = set()
+    for raw in refs:
+        ref: Mapping[str, Any] = {"asset_id": raw} if isinstance(raw, str) else raw
+        if not isinstance(ref, Mapping):
+            continue
+        record = _resolve_typed_ref(ref, assets_by_id)
+        if record is None:
+            continue
+        record = _attach_native_reference(record, ref)
+        key = (
+            record.get("media_type"),
+            record.get("media_id"),
+            record.get("event_id"),
+            record.get("source_keyframe_asset_id"),
+            record.get("mapping_status"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        resolved.append(record)
+    return resolved
+
+
+def _attach_native_reference(
+    record: dict[str, Any], ref: Mapping[str, Any]
+) -> dict[str, Any]:
+    """保留引用自带的原生定位/指纹；组/场景没有文档 revision 时指纹仍可核对。"""
+    fingerprint = str(ref.get("read_fingerprint") or "")
+    if fingerprint:
+        record["read_fingerprint"] = fingerprint
+    locator = ref.get("native_locator")
+    if isinstance(locator, Mapping) and locator:
+        record["native_locator"] = dict(locator)
+    document_id = str(ref.get("document_id") or "")
+    if document_id:
+        record["document_id"] = document_id
+    revision = ref.get("document_revision")
+    if revision is not None:
+        record["document_revision"] = revision
+    return record
+
+
+def media_mapping_complete(resolved: Sequence[Mapping[str, Any]]) -> bool:
+    """所有需要定位的引用都映射成功才算完整；失败用 ``unavailable`` 表达。"""
+    return all(item.get("mapping_status", "ok") == "ok" for item in resolved)
 
 
 def resolve_gt_media(
@@ -422,19 +807,25 @@ def resolve_gt_media(
 
 
 def modality_metrics(
-    gt_refs: list[dict[str, str]], predicted_media: list[dict[str, Any]]
+    gt_refs: list[dict[str, str]],
+    predicted_media: list[dict[str, Any]],
+    *,
+    available: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """1.0 ``:1206``：总量、图片、视频三组 triplet。
 
-    ``predicted_media`` 是**哪一批**由调用方决定，函数本身不关心。调用方现在传两次：
-    一次交付集（``predicted_media``）、一次候选集（``retrieved_candidate_media``）——
-    1.0 把那三个集分开算正是因为它的候选集与交付集是两份数据；2.0 此前只有交付一份，
-    于是「检索没找到」与「找到了没交付」在指标上完全一样。
+    ``predicted_media`` 是**哪一批**由调用方决定，函数本身不关心。调用方现在传三次：
+    交付集、直接候选集、事件成员展开——三者必须分别记录，不能拿交付或引用冒充召回。
+
+    ``mapping_status='unavailable'`` 的记录没有可信媒体键，**不参与**预测集合；
+    ``available=False`` 时比值一律为 ``None``（缺失不是 0，也不是假通过）。
     """
     gt_keys = {media_key(ref.get("media_type"), ref.get("media_id")) for ref in gt_refs}
     predicted_keys = {
         media_key(item.get("media_type"), item.get("media_id") or item.get("file_name"))
         for item in predicted_media
+        if item.get("mapping_status", "ok") != "unavailable"
+        and (item.get("media_id") or item.get("file_name"))
     }
     result = {"media": metric_triplet(gt_keys, predicted_keys)}
     for media_type in ("image", "video"):
@@ -442,6 +833,9 @@ def modality_metrics(
             {key for key in gt_keys if key[0] == media_type},
             {key for key in predicted_keys if key[0] == media_type},
         )
+    if not available:
+        for triplet in result.values():
+            triplet.update({"precision": None, "recall": None, "f1": None, "status": "unavailable"})
     return result
 
 

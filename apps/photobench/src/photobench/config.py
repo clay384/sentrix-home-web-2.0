@@ -145,6 +145,9 @@ class Settings:
     #: ``SystemdSentrixProcess``——重启走 ``systemctl --user``，运行端点读单元环境。
     #: 生产（``deploy/systemd/`` 的单元）填 ``sentrix-api.service``。
     sentrix_service_unit: str = ""
+    #: 外部托管的 2.0 进程：只观测、绝不重启。默认 False，保持既有评测装配行为；
+    #: 需要独立 PB 实例指向另一台/另一份已运行产品时显式打开。
+    sentrix_external_process: bool = False
     #: 部署形态（``server`` / ``mac``）。只读，用于诊断；默认值见上面的 helpers。
     deployment_profile: str = "server"
     qa_concurrency: int = 0
@@ -205,4 +208,5 @@ class Settings:
             sentrix_pid_file=_root("PHOTOBENCH_SENTRIX_PID_FILE", APP_ROOT / "logs" / "sentrix-process.json"),
             sentrix_log_path=_root("PHOTOBENCH_SENTRIX_LOG_PATH", APP_ROOT / "logs" / "sentrix.log"),
             sentrix_service_unit=os.environ.get("PHOTOBENCH_SENTRIX_SERVICE_UNIT", "").strip(),
+            sentrix_external_process=os.environ.get("PHOTOBENCH_SENTRIX_EXTERNAL_PROCESS") == "1",
         )

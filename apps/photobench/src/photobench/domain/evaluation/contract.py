@@ -9,6 +9,9 @@ from pathlib import PurePosixPath
 from typing import Any
 
 VERSION = "evaluation-2026.11.03-v1"
+#: 媒体映射口径版本。视频组/场景/帧映射到源视频 root 之后新增的指标用这个标识，
+#: 旧答卷（无此字段）按旧口径读取，不被重算或改写。
+MEDIA_MAPPING_VERSION = "media-mapping-v1"
 SCORERS = {"choice_judge", "media_set", "open_judge", "atm_number", "atm_open", "atm_list"}
 
 

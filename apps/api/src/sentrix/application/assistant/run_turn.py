@@ -391,6 +391,47 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
                 "observation_version": 1,
             },
         )
+    # 评测分层投影：直接候选保留真实的 source_kind/root/locator，视频组/场景命中
+    # 才能按源视频计分；回答引用只存 result_set_id+handle，不冒充召回或交付。
+    # 与 ``retrieved_candidates`` 同一口径：**最后一次成功检索**的对象，不是全部
+    # 检索调用的累计。这样图片候选集不会因为中间多搜了一次而变大。
+    search_records = [
+        record
+        for record in state.records
+        if record.status == "ok" and record.tool == "search_memories"
+    ]
+    last_search = search_records[-1] if search_records else None
+    returned_objects = (last_search.observation.get("objects") or []) if last_search else []
+    candidate_objects = [
+        {
+            "result_set_id": last_search.observation.get("result_set_id") if last_search else None,
+            "handle": str(obj.get("handle") or ""),
+            "object_kind": str(obj.get("object_kind") or "asset"),
+            "object_id": str(obj.get("object_id") or obj.get("asset_id") or ""),
+            "source_kind": str(obj.get("source_kind") or ""),
+            "root_asset_id": str(obj.get("root_asset_id") or ""),
+            "document_id": str(obj.get("document_id") or ""),
+            "document_revision": obj.get("document_revision"),
+            # 视频组/场景没有图片文档 revision 时，原生指纹才是它的一致性命中；
+            # 显式保留，供评测区分「引用一致」与「文档版本一致」。
+            "read_fingerprint": str(obj.get("read_fingerprint") or ""),
+            "native_locator": dict(obj.get("native_locator") or {})
+            if isinstance(obj.get("native_locator"), Mapping)
+            else {},
+        }
+        for obj in returned_objects
+        if isinstance(obj, dict) and (obj.get("object_id") or obj.get("asset_id"))
+    ]
+    answer_references = [
+        {
+            "result_set_id": record.observation.get("result_set_id"),
+            "handle": str(handle),
+        }
+        for record in state.records
+        if record.status == "ok" and record.tool == "final_answer"
+        for handle in record.observation.get("source_citations") or []
+        if str(handle).strip()
+    ]
     return {
         "model_calls": calls,
         "planner": {
@@ -450,6 +491,8 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
         ],
         "answer_coverage": session.best_coverage,
         "retrieved_candidates": list(state.retrieved_candidates),
+        "candidate_objects": candidate_objects,
+        "answer_references": answer_references,
         "source_reads": [
             dict(record.observation)
             for record in state.records
@@ -469,6 +512,14 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
                     for record in state.records
                     if record.status == "ok" and record.tool == "search_memories"
                     for asset_id in record.observation.get("returned_asset_ids", [])
+                )
+            ),
+            "event_ids": list(
+                dict.fromkeys(
+                    str(event_id)
+                    for record in state.records
+                    if record.status == "ok" and record.tool == "search_memories"
+                    for event_id in record.observation.get("returned_event_ids", [])
                 )
             ),
             "member_asset_ids": list(
@@ -493,6 +544,8 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
                     "result_set_id": record.observation.get("result_set_id"),
                     "page": record.observation.get("page"),
                     "asset_ids": record.observation.get("returned_asset_ids", []),
+                    "event_ids": record.observation.get("returned_event_ids", []),
+                    "member_asset_ids": record.observation.get("member_asset_ids", []),
                 }
                 for record in state.records
                 if record.status == "ok" and record.tool in RETRIEVAL_TOOLS
