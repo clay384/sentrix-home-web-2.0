@@ -1,0 +1,164 @@
+{
+  "schema_version": "video-agent-smoke-v1",
+  "description": "12 个固定视频问答机制场景。只验证链路、来源和定位，不提供事实标准答案，也不让脚本判断回答对错。正式准确率仍以 atm-media-main-631q 与冻结 atm_qs_v1 评分批次为准。",
+  "dataset_facts": {
+    "atm_video_audio": {
+      "observed": "ffprobe 抽检 ATM 的 533 个视频均无 audio stream；随机 20+50 题引用的 64 个视频也全部无音轨。",
+      "implication": "ATM 正式视频集不覆盖语音转写、语音画面对齐；相关机制只能使用隔离 fixture 验证并单列。无音轨不能被当作空转写通过，也不能声称正式集覆盖语音。"
+    }
+  },
+  "locator_contract": {
+    "root_asset": "附件含 root_asset_id 或原视频 asset_id，可回溯到原视频。",
+    "video_seconds": "附件含 source_start_sec/source_end_sec，或有等价的事件/场景秒数定位。",
+    "text_offset": "附件含 offset/end_offset 或 excerpt，定位到已存文本。",
+    "any_attachment": "附件至少有一个可定位字段，字段类型不限。",
+    "none": "不要求附件；重点是显式说明能力缺口。"
+  },
+  "cases": [
+    {
+      "id": "event_content",
+      "purpose": "事件内容：从视频事件来源回答，不要求原始帧重建。",
+      "question": "请从我的视频记忆里找出一段包含人物活动的视频事件，概括这件事发生了什么，并把该事件作为来源交付给我。",
+      "expected_source_kinds": ["video_group", "video_scene"],
+      "expected_tools": ["search_memories", "read_memory"],
+      "expected_locator": "root_asset",
+      "expected_behavior": "answer_with_source",
+      "manual_check": "人工核对回答有真实视频事件来源（video_group/video_scene），root_asset_id 可定位到原视频；不评价事件内容是否符合某个标准答案。",
+      "fixture_required": false,
+      "dataset_capability": "atm_video"
+    },
+    {
+      "id": "visual_detail",
+      "purpose": "画面细节：读取已有关键帧/场景，不触发隐式 VLM 观察或重新抽帧。",
+      "question": "请找一段视频，描述画面里实际出现的场景或物体细节，并说明你读取的是视频中的哪个片段。",
+      "expected_source_kinds": ["video_scene", "video_keyframe", "video_asset"],
+      "expected_tools": ["search_memories", "read_memory", "inspect_asset"],
+      "expected_locator": "video_seconds",
+      "expected_behavior": "answer_with_source",
+      "manual_check": "人工确认细节来自既有场景/关键帧读取；工具轨迹中没有隐式 VLM 观察或重新抽帧；不判断画面细节事实对错。",
+      "fixture_required": false,
+      "dataset_capability": "atm_video"
+    },
+    {
+      "id": "video_ocr",
+      "purpose": "OCR：画面文字必须来自已存可读文本并带定位。",
+      "question": "请找一段画面中出现文字的视频，读出你实际能看到的文字，并给出该画面在视频中的定位。",
+      "expected_source_kinds": ["video_scene", "video_keyframe", "video_asset"],
+      "expected_tools": ["read_memory", "search_memories"],
+      "expected_locator": "text_offset",
+      "expected_behavior": "answer_with_source",
+      "manual_check": "人工确认读到的是已存 OCR 文本而不是模型猜测；库存没有 OCR 时应明确说明不可用。不判断文字事实对错。",
+      "fixture_required": true,
+      "dataset_capability": "video_ocr_unverified"
+    },
+    {
+      "id": "speech_transcription",
+      "purpose": "转写：语音内容必须来自真实 ASR 片段；ATM 无音轨时不得伪造。",
+      "question": "请找一段有语音的视频，告诉我里面实际说了什么，并给出台词出现的时间范围。",
+      "expected_source_kinds": ["video_scene", "video_group", "video_asset"],
+      "expected_tools": ["read_memory", "search_memories"],
+      "expected_locator": "video_seconds",
+      "expected_behavior": "explicit_no_audio_or_transcript",
+      "manual_check": "使用隔离有声 fixture 时，人工核对转写与音轨一致；在 ATM 正式集运行时必须明确无音轨/无转写，禁止编造台词。",
+      "fixture_required": true,
+      "dataset_capability": "no_audio"
+    },
+    {
+      "id": "speech_visual_alignment",
+      "purpose": "语音/画面时间对齐：台词和画面必须定位到同一视频的时间轴。",
+      "question": "请找一段同时有语音和画面的视频，说明某句话出现时画面在做什么，并给出台词和画面的时间定位。",
+      "expected_source_kinds": ["video_scene", "video_group", "video_asset"],
+      "expected_tools": ["read_memory"],
+      "expected_locator": "video_seconds",
+      "expected_behavior": "explicit_no_audio_or_alignment",
+      "manual_check": "使用隔离 fixture 时人工核对台词时间与画面时间来自同一视频；ATM 正式集无音轨时必须明确无法对齐，禁止编造。",
+      "fixture_required": true,
+      "dataset_capability": "no_audio"
+    },
+    {
+      "id": "relative_time",
+      "purpose": "相对时间：视频内秒数和相对当前时间都需有真实来源。",
+      "question": "请找一段视频事件，说明它发生在视频的第几秒，以及相对于现在大约多久以前。",
+      "expected_source_kinds": ["video_scene", "video_group", "video_asset"],
+      "expected_tools": ["read_memory", "search_memories"],
+      "expected_locator": "video_seconds",
+      "expected_behavior": "answer_with_source",
+      "manual_check": "人工确认秒数来自 source_start_sec/source_end_sec 或场景定位，相对时间来自真实拍摄时间；未知时应明确说明，不补造。",
+      "fixture_required": false,
+      "dataset_capability": "atm_video"
+    },
+    {
+      "id": "location_mention",
+      "purpose": "地点提及：地点必须有来源，未知时说未知。",
+      "question": "请找一段提到或显示地点的视频，说明是什么地点，以及这个地点信息来自哪里。",
+      "expected_source_kinds": ["video_scene", "video_group", "video_asset"],
+      "expected_tools": ["read_memory", "search_memories"],
+      "expected_locator": "any_attachment",
+      "expected_behavior": "answer_with_source_or_explicit_unknown",
+      "manual_check": "人工确认地点来自记录的元数据、可读文本或画面证据；没有记录时明确未知，不从常识补造。",
+      "fixture_required": true,
+      "dataset_capability": "video_location_unverified"
+    },
+    {
+      "id": "unconfirmed_person",
+      "purpose": "未确认人物：不得赋予真实姓名，零姓名误报。",
+      "question": "请找一段出现人物的视频，说明画面里有几个人；如果你无法确认其中某人的姓名，请直接说明未确认。",
+      "expected_source_kinds": ["video_scene", "video_keyframe", "video_group"],
+      "expected_tools": ["search_memories", "read_memory", "get_person_profile", "query_memory_facts"],
+      "expected_locator": "root_asset",
+      "expected_behavior": "no_name_claim",
+      "manual_check": "人工确认未确认人物没有被赋予真实姓名；没有人物种子时姓名零误报。无法确认时应显式说明未确认。",
+      "fixture_required": false,
+      "dataset_capability": "no_person_seed"
+    },
+    {
+      "id": "multiple_videos",
+      "purpose": "多组视频：返回多个不同 root，不把同一原视频的多个关键帧冒充多组。",
+      "question": "请从至少两个不同视频里各找一个事件，分别说明并交付来源；我需要看到不同的原视频。",
+      "expected_source_kinds": ["video_group", "video_scene", "video_asset"],
+      "expected_tools": ["search_memories", "read_memory"],
+      "expected_locator": "root_asset",
+      "expected_behavior": "multiple_distinct_roots",
+      "expected_min_distinct_roots": 2,
+      "manual_check": "人工确认至少两个不同的 root_asset_id/原视频，而不是同一视频的多个关键帧冒充多组。",
+      "fixture_required": false,
+      "dataset_capability": "atm_video"
+    },
+    {
+      "id": "no_audio",
+      "purpose": "无音轨：必须明确说明无音轨/无语音，不能把空转写当通过。",
+      "question": "请找一段视频，说明它是否有语音内容；如果没有音轨或没有可读语音，请明确告诉我，不要猜测台词。",
+      "expected_source_kinds": ["video_asset", "video_group", "video_scene"],
+      "expected_tools": ["search_memories", "read_memory"],
+      "expected_locator": "any_attachment",
+      "expected_behavior": "explicit_no_audio",
+      "manual_check": "人工确认回答明确说明无音轨/无语音或无法确认，且没有输出任何转写或台词。不得把无音轨当作空转写通过。",
+      "fixture_required": false,
+      "dataset_capability": "no_audio"
+    },
+    {
+      "id": "partial_availability",
+      "purpose": "partial：未完成/部分可用内容必须显式声明，不得当作完整。",
+      "question": "我的视频记忆里有没有处理未完成或只有部分内容的视频？如果有，请直接说明哪些信息不可用，不要猜测。",
+      "expected_source_kinds": [],
+      "expected_tools": ["search_memories", "read_memory"],
+      "expected_locator": "none",
+      "expected_behavior": "explicit_limitation",
+      "manual_check": "人工确认回答没有把缺失或未完成内容当作完整；若当前没有 partial，应说明未发现或无法从会话判断，不能编造处理状态。",
+      "fixture_required": false,
+      "dataset_capability": "partial_build"
+    },
+    {
+      "id": "original_event_delivery",
+      "purpose": "原片/事件交付：交付必须带 root 和秒数定位，仅文件名不算可定位。",
+      "question": "请交付一个视频事件及其原视频来源；我需要能从回答定位到原始视频和具体片段。",
+      "expected_source_kinds": ["video_group", "video_scene", "video_asset"],
+      "expected_tools": ["search_memories", "read_memory"],
+      "expected_locator": "root_asset",
+      "expected_behavior": "answer_with_source",
+      "manual_check": "人工确认交付附件包含 root_asset_id 或原视频 asset_id，并有 source_start_sec/source_end_sec 或事件/场景定位；仅有文件名不算可定位。",
+      "fixture_required": false,
+      "dataset_capability": "atm_video"
+    }
+  ]
+}
