@@ -84,7 +84,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -722,6 +722,10 @@ class ImportAssets:
         if asset.media_type is MediaType.TEXT:
             semantics = self._observer.prepare(asset) if self._observer is not None else None
             return PreparedImage(semantics=semantics)
+        if asset.media_type is MediaType.VIDEO:
+            # 真正的媒体类型闸门：源视频只登记/复用观察桥，绝不把原视频文件交给
+            # 图片人脸检测器、视觉索引或事件归并。关键帧是 IMAGE，不受此闸门影响。
+            return PreparedImage()
         started = time.perf_counter()
         faces = self._face_enroller.prepare(asset.path) if self._face_enroller is not None else None
         semantics = None
@@ -757,6 +761,11 @@ class ImportAssets:
         """
         if asset.media_type is MediaType.TEXT:
             return self._commit_text(asset, prepared)
+        if asset.media_type is MediaType.VIDEO:
+            # 源视频：只落一条观察供派生索引桥使用；不跑人脸、普通图片归并或图片文档发布。
+            # 视频内容以原生 video/group JSON 为准（见 build_video_memory）。
+            observation = self._import_observation(asset)
+            return ProcessedAsset(observation_id=observation.id)
 
         placed = self._index_place(asset)
         indexed = self._index_visual(asset, prepared)
@@ -790,6 +799,38 @@ class ImportAssets:
             faces=len(enrollments),
             text_rows=text_rows,
         )
+
+    def process_group_frame(
+        self, asset: Asset, event_id: str, semantics: ObservationSemantics | None
+    ) -> ProcessedAsset:
+        """Index frame evidence, using the group observation on its representative frame."""
+        prepared = self.prepare_image(asset)
+        if semantics is not None:
+            place = prepared.semantics.place if prepared.semantics is not None else ""
+            prepared = replace(prepared, semantics=replace(semantics, place=place))
+        return self.commit_image(asset, prepared, forced_event_id=event_id)
+
+    def index_video_memory(self, asset: Asset, memory: dict[str, object]) -> None:
+        """Refresh the existing source observation and its search projections."""
+        observation = self._import_observation(asset)
+        tags, entities = memory.get("tags"), memory.get("entities")
+        objects = tuple(
+            dict.fromkeys(
+                str(item) for field in (tags, entities) if isinstance(field, list) for item in field
+            )
+        )
+        observation = self._observations.enrich(
+            observation.id,
+            semantics=ObservationSemantics(
+                caption=str(memory["caption"]),
+                ocr_text=str(memory["ocr_text"]),
+                objects=objects,
+                place=observation.place,
+                confidence=0.8 if memory["caption"] else 0.0,
+            ),
+        )
+        self._index_text(observation, None)
+        self._project_lexical(observation)
 
     def _import_observation(self, asset: Asset, *, source_text: str = "") -> Observation:
         # 重放复用最早的观察，避免重复创建向量、词项和事件归属。

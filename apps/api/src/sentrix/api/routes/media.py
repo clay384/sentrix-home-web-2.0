@@ -38,6 +38,7 @@ from sentrix.api.schemas.media import (
     MediaDeletionRecordResponse,
     SourceEvidencePayload,
 )
+from sentrix.application.media.build_video_memory import PROCESSING_VERSION
 from sentrix.application.media.delete_asset import DeleteAsset
 from sentrix.application.media.documents import parse_document_package
 from sentrix.application.media.import_assets import ImportRequest, StagedImport
@@ -527,13 +528,21 @@ def _process_is_alive(pid: int) -> bool:
 
 
 def _video_config_hash(container: Container) -> str:
+    """视频作业可复用性指纹：协议、模型身份与输入配置。
+
+    原生 ``group.signature`` 只含帧 ID/哈希/时间，换模型后仍然相同，不足以证明
+    「认证复用」成立；作业级 config_hash 必须把这些维度一起钉住，不一致时阻挡复用。
+    """
     settings = container.settings
     config = {
-        "pipeline_version": "video-v1",
+        "pipeline_version": "video-memory-v2",
+        "group_prompt_protocol": PROCESSING_VERSION,
+        "qwen_asr_base_url": settings.qwen_asr_base_url,
         "embedding_scheme": settings.embedding_scheme,
         "cross_modal_attention_enabled": settings.cross_modal_attention_enabled,
         "qwen_asr_model": settings.qwen_asr_model,
         "vlm_base_url": settings.vlm_base_url,
+        "vlm_model": settings.vlm_model,
         "legacy_clip_url": settings.legacy_clip_url,
     }
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8")).hexdigest()
@@ -560,6 +569,15 @@ def _run_video_job(container: Container, job_id: str) -> None:
             job = container.video_repository.get_job(job_id)
             if job is None:
                 raise KeyError(job_id)
+            stored_config = str(job.get("config_hash") or "")
+            current_config = _video_config_hash(container)
+            if stored_config != current_config:
+                # 模型身份/组提示词协议/输入配置不一致，或旧记录无法证明一致（空指纹）：
+                # 明确阻止“认证复用”，不暗中再次发模型。由显式重处理决定。
+                raise RuntimeError(
+                    "video memory config changed; explicit reprocess required "
+                    f"(stored={stored_config[:12] or 'none'} current={current_config[:12]})"
+                )
             asset_id = str(job["asset_id"])
             asset = container.asset_repository.get(asset_id)
             if asset is None or not Path(asset.path).is_file():
@@ -602,6 +620,13 @@ def _run_video_job(container: Container, job_id: str) -> None:
                     raise RuntimeError("video probe artifact missing")
                 mark("VIDEO_PROBE", artifact="assets.metadata_json.video_metadata")
 
+            video_probe = container.video_repository.probe(asset_id)
+            metadata = video_probe.metadata if video_probe else None
+            no_audio = metadata is not None and metadata.audio_probed and metadata.audio_stream_index is None
+            audio_status = (
+                "no_audio" if no_audio else "disabled" if container.audio_transcriber is None else "success"
+            )
+
             source_stage = container.video_repository.stage(job_id, "SOURCE_MEMORY") or {}
             source_memory_exists = bool(container.observation_repository.list_by_asset(asset_id))
             if source_stage.get("status") != "SUCCEEDED" or not source_memory_exists:
@@ -636,7 +661,7 @@ def _run_video_job(container: Container, job_id: str) -> None:
                 try:
                     segments = tuple(
                         container.audio_transcriber.transcribe_video(Path(asset.path))
-                        if container.audio_transcriber is not None
+                        if container.audio_transcriber is not None and not no_audio
                         else ()
                     )
                     payload = [
@@ -704,7 +729,8 @@ def _run_video_job(container: Container, job_id: str) -> None:
                         error_message=str(error),
                     )
                     raise RuntimeError("speech checkpoint is missing or corrupt") from error
-            if speech_stage.get("status") == "SKIPPED":
+            if degraded or speech_stage.get("status") == "SKIPPED":
+                audio_status = "failed"
                 degraded = True
 
             for stage_name in ("FRAME_SAMPLE_VSD", "EVENT_BUILD", "KEYFRAME_MEMORY"):
@@ -739,9 +765,18 @@ def _run_video_job(container: Container, job_id: str) -> None:
                 and len(container.event_repository.list_video_scenes(asset_id)) == len(derived_frames)
                 and all(container.observation_repository.list_by_asset(frame.id) for frame in derived_frames)
             )
-            stage_artifacts_complete = scene_artifacts_valid and all(
-                (container.video_repository.stage(job_id, stage_name) or {}).get("status") == "SUCCEEDED"
-                for stage_name in ("FRAME_SAMPLE_VSD", "EVENT_BUILD", "KEYFRAME_MEMORY")
+            video_memory = container.video_repository.read_video_memory_record(asset_id, asset_id)
+            stage_artifacts_complete = (
+                bool(
+                    video_memory
+                    and video_memory.get("processing_version") == "video-memory-v2"
+                    and video_memory["status"] == "complete"
+                )
+                and scene_artifacts_valid
+                and all(
+                    (container.video_repository.stage(job_id, stage_name) or {}).get("status") == "SUCCEEDED"
+                    for stage_name in ("FRAME_SAMPLE_VSD", "EVENT_BUILD", "KEYFRAME_MEMORY")
+                )
             )
             if not stage_artifacts_complete:
                 for stage_name in ("FRAME_SAMPLE_VSD", "EVENT_BUILD", "KEYFRAME_MEMORY"):
@@ -795,14 +830,19 @@ def _run_video_job(container: Container, job_id: str) -> None:
                     plan_digest = hashlib.sha256(plan_payload).hexdigest()
                     if frame_stage.get("input_hash") == plan_digest:
                         raw_windows = json.loads(plan_payload)
-                        planned_windows = tuple(
-                            SceneWindow(
-                                index=int(item["index"]),
-                                start_sec=float(item["start_sec"]),
-                                end_sec=float(item["end_sec"]),
-                                selected_timestamp_sec=float(item["selected_timestamp_sec"]),
+                        planned_windows = (
+                            tuple(
+                                SceneWindow(
+                                    index=int(item["index"]),
+                                    start_sec=float(item["start_sec"]),
+                                    end_sec=float(item["end_sec"]),
+                                    selected_timestamp_sec=float(item["selected_timestamp_sec"]),
+                                    selection_group=item.get("selection_group"),
+                                )
+                                for item in raw_windows
                             )
-                            for item in raw_windows
+                            if all("selection_group" in item for item in raw_windows)
+                            else None
                         )
                 except (ValueError, KeyError, TypeError, json.JSONDecodeError):
                     planned_windows = None
@@ -825,6 +865,7 @@ def _run_video_job(container: Container, job_id: str) -> None:
                             "start_sec": window.start_sec,
                             "end_sec": window.end_sec,
                             "selected_timestamp_sec": window.keyframe_timestamp_sec,
+                            "selection_group": window.selection_group,
                         }
                         for window in windows
                     ],
@@ -851,11 +892,13 @@ def _run_video_job(container: Container, job_id: str) -> None:
                 ).execute(
                     asset_id,
                     transcription_segments=segments,
+                    audio_status=audio_status,
                     planned_windows=planned_windows,
                     on_scene_plan=save_scene_plan,
                 )
                 if extraction.reason:
                     raise RuntimeError(f"video scene processing did not complete: {extraction.reason}")
+                degraded = degraded or extraction.memory_partial
                 container.video_repository.save_processing_timings(asset_id, extraction.timings)
                 mark("FRAME_SAMPLE_VSD", artifact=f"sqlite:video_keyframes(parent_asset_id={asset_id})")
                 mark("EVENT_BUILD", artifact=f"sqlite:events(source_asset_id={asset_id})")
