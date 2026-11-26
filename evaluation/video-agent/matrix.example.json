@@ -54,7 +54,7 @@
     "bootstrap": 10000,
     "cluster_key": "source_qa_id",
     "image_non_inferiority_margin": -0.02,
-    "qa_concurrency": 1,
+    "qa_concurrency": 4,
     "baseline_runs": [
       {
         "role": "image",
@@ -84,17 +84,17 @@
       "base_url": null
     },
     "agent": {
-      "model_profile": "big_model",
+      "model_profile": "doubao-seed-2.1-lite",
       "endpoint_model": "doubao-seed-2.1-lite",
       "base_url": null,
       "reasoning": true,
       "graph_enabled": true,
-      "turn_timeout": null,
+      "turn_timeout": 3660,
       "tool_budget": {
-        "reasoning_max_model_calls": 3,
-        "reasoning_max_tool_calls": 3,
-        "reasoning_max_search_calls": 1,
-        "reasoning_max_other_tool_calls": 3
+        "reasoning_max_model_calls": 100,
+        "reasoning_max_tool_calls": 600,
+        "reasoning_max_search_calls": 100,
+        "reasoning_max_other_tool_calls": 500
       }
     },
     "asr": {
