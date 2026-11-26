@@ -30,3 +30,6 @@ logs/
 *.env.local
 /data/
 *.egg-info/
+
+# isolated candidate runtime (image copy, logs, env)
+runtime/
