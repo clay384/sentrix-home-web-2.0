@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from sentrix.domain.retrieval.models import CandidateHit, FusedCandidate
 
@@ -99,3 +100,102 @@ def fuse(
             )
 
     return sorted(candidates.values(), key=lambda item: (-item.score, item.asset_id))
+
+
+# ---- 能力归一化 RRF（D08）：未来跨视觉/文本/纯音频组合的纯规则 -------------------
+#
+# 普通 image/video 资产仍走上面的 ``fuse``（冻结的 2.5/1/0.5 权重）。下面这条规则只
+# 给「请求允许的通道 × 资产固有能力」这种组合用，当前 image/video 请求不进入这个
+# profile。公式冻结为：
+#
+#   R(r) = 61 / (60 + r)；未命中 = 0
+#   S(o) = Σ[w_c × R(rank_c(o))] / Σ[w_c，c ∈ E(o)]
+#
+# E(o) 必须在看结果之前确定：它只由「请求允许的通道」与「资产固有能力」决定。
+# 「本来不适用」的通道不进分母；而没命中 / 字段为空 / 服务失败 / 索引缺失都不算
+# 不适用，分母保留、分子记 0。每个目标每个逻辑通道最多一票。
+
+CAPABILITY_RRF_K = RRF_K
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityContribution:
+    """一条通道对某个目标的归一化贡献，供 ranking_details 使用。"""
+
+    channel: str
+    applicable: bool
+    rank: int
+    weight: float
+    rrf: float
+    contribution: float
+
+
+def best_rank_per_channel(hits: Sequence[tuple[str, int]]) -> dict[str, int]:
+    """把同一目标的原始命中压成「每逻辑通道一票」，取该通道最好名次。
+
+    视频多帧命中同一 root、同一观察的语义/episodic 副本都会在这里被合并；存储副本
+    和帧数不能变成更多佐证。
+    """
+    best: dict[str, int] = {}
+    for channel, rank in hits:
+        if rank <= 0:
+            continue
+        current = best.get(channel)
+        if current is None or rank < current:
+            best[channel] = rank
+    return best
+
+
+def capability_contributions(
+    ranks: Mapping[str, int],
+    *,
+    applicable_channels: Sequence[str],
+    weights: Mapping[str, float] | None = None,
+    k: int = CAPABILITY_RRF_K,
+) -> tuple[CapabilityContribution, ...]:
+    """逐通道展开归一化 RRF；``ranks`` 里不属于 E(o) 的通道直接忽略。
+
+    返回顺序与 ``applicable_channels`` 去重后的顺序一致。``ranks`` 中 rank<=0 或缺项
+    视为「未命中」：``rrf=0``，但权重仍留在分母里。
+    """
+    applicable: list[str] = []
+    seen: set[str] = set()
+    for channel in applicable_channels:
+        if channel in seen:
+            continue
+        seen.add(channel)
+        applicable.append(channel)
+    rows: list[CapabilityContribution] = []
+    for channel in applicable:
+        weight = float(weights.get(channel, 1.0)) if weights is not None else 1.0
+        rank = int(ranks.get(channel, 0) or 0)
+        rrf = (k + 1) / (k + rank) if rank > 0 else 0.0
+        rows.append(
+            CapabilityContribution(
+                channel=channel,
+                applicable=True,
+                rank=rank if rank > 0 else 0,
+                weight=weight,
+                rrf=rrf,
+                contribution=weight * rrf,
+            )
+        )
+    return tuple(rows)
+
+
+def capability_normalized_rrf(
+    ranks: Mapping[str, int],
+    *,
+    applicable_channels: Sequence[str],
+    weights: Mapping[str, float] | None = None,
+    k: int = CAPABILITY_RRF_K,
+) -> float:
+    """D08 公式的标量值；不适用通道不进分母，缺索引/失败/未命中不删分母。"""
+    rows = capability_contributions(
+        ranks, applicable_channels=applicable_channels, weights=weights, k=k
+    )
+    denominator = sum(row.weight for row in rows if row.applicable)
+    if denominator <= 0:
+        return 0.0
+    numerator = sum(row.contribution for row in rows if row.applicable)
+    return numerator / denominator

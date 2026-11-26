@@ -147,6 +147,52 @@ class LexicalSearch(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class MemorySourceSearchHit:
+    """共同词法投影（``memory_source_search``）的一行命中。
+
+    这是**派生投影**，不是记忆权威。``lexical_rank`` 只在该单一 FTS 表内可比，
+    调用方不能把它与 ``observation_search_terms`` 的原始分数相加。
+    """
+
+    record_id: str
+    scope_id: str
+    object_kind: str
+    source_kind: str
+    object_id: str
+    root_asset_id: str
+    source_ref: str
+    field_type: str
+    locator: Mapping[str, object]
+    search_text: str
+    source_fingerprint: str
+    content_generation: int = 0
+    index_generation: int = 0
+    bm25: float = 0.0
+    lexical_rank: int = 0
+
+
+class MemorySourceSearch(Protocol):
+    """共同词法投影的读取侧（P3 ``SqliteMemorySourceSearchRepository`` 已实现）。
+
+    只声明 P4 真正会用的两件事：单一 FTS 表内检索与 scope 计数。视频/混合查询用它
+    取 group/segment/整片文本；image-only 基线仍走原有 FTS/向量。
+    """
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope_id: str,
+        source_kinds: Sequence[str] = (),
+        field_types: Sequence[str] = (),
+        object_kinds: Sequence[str] = (),
+        limit: int = 50,
+    ) -> Sequence[MemorySourceSearchHit]: ...
+
+    def count(self, scope_id: str) -> int: ...
+
+
 class VectorRepository(Protocol):
     """权威向量存储。SQLite 是唯一实现，也是索引重建的数据来源。
 

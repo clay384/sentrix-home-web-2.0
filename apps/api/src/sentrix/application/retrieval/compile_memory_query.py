@@ -23,7 +23,7 @@ from sentrix.domain.assistant.ports import PersonDirectory
 from sentrix.domain.identity.ports import FaceRepository
 from sentrix.domain.media.capture_time import within_time_bounds
 from sentrix.domain.media.models import MediaType, Observation
-from sentrix.domain.media.ports import AssetRepository, ObservationRepository
+from sentrix.domain.media.ports import AssetRepository, ObservationRepository, VideoRepository
 from sentrix.domain.memories.events import EventDocument
 from sentrix.domain.memories.ports import EventDocumentRepository
 from sentrix.domain.places.aliases import PlaceAliases
@@ -86,6 +86,11 @@ class CompiledQuery:
     eligible_assets: frozenset[str] | None = None
     eligible_events: frozenset[str] | None = None
     event_witnesses: Mapping[str, tuple[EventWitness, ...]] = field(default_factory=dict)
+    #: 可访问的源视频（root）与当前 root 引用的组。视频组/场景/帧不能脱离 root 解释。
+    video_roots: frozenset[str] | None = None
+    video_groups: frozenset[str] | None = None
+    #: ``same_segment`` 的真实片段 witness：group_id → 落在该组记录区间内的 segment_id。
+    segment_witnesses: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     scene: str = ""
     exactly: bool = False
     exact_field_types: tuple[str, ...] = ()
@@ -118,6 +123,7 @@ class MemoryQueryCompiler:
         aliases: PlaceAliases,
         people: PersonDirectory,
         faces: FaceRepository,
+        video: VideoRepository | None = None,
     ) -> None:
         self._assets = assets
         self._observations = observations
@@ -126,6 +132,7 @@ class MemoryQueryCompiler:
         self._aliases = aliases
         self._people = people
         self._faces = faces
+        self._video = video
 
     @property
     def aliases(self) -> PlaceAliases:
@@ -247,20 +254,37 @@ class MemoryQueryCompiler:
             applied_filters=tuple(applied),
         )
 
+        has_video = MediaType.VIDEO in set(media)
+        has_image = MediaType.IMAGE in set(media)
+        video_roots, video_groups, segment_witnesses = (
+            self._video_eligibility(compiled, scope_id=scope_id) if has_video else (None, None, {})
+        )
+        compiled = self._replace(
+            compiled,
+            video_roots=video_roots,
+            video_groups=video_groups,
+            segment_witnesses=segment_witnesses,
+        )
+
         if request.granularity is SearchGranularity.ASSET:
-            eligible = self._asset_eligibility(compiled, scope_id=scope_id)
+            eligible = self._asset_eligibility(compiled, scope_id=scope_id) if has_image else frozenset()
             return self._replace(compiled, eligible_assets=eligible)
-        if request.filters.time_role == "occurrence":
-            eligible = self._event_eligibility(compiled, scope_id=scope_id)
+        # 视频组是事件级来源；image-only 才走图片事件文档资格。
+        if has_image:
+            if request.filters.time_role == "occurrence":
+                eligible = self._event_eligibility(compiled, scope_id=scope_id)
+                return self._replace(
+                    compiled,
+                    eligible_events=frozenset(eligible[0]),
+                    event_witnesses=eligible[1],
+                )
+            eligible_events, witnesses = self._event_eligibility(compiled, scope_id=scope_id)
             return self._replace(
                 compiled,
-                eligible_events=frozenset(eligible[0]),
-                event_witnesses=eligible[1],
+                eligible_events=frozenset(eligible_events),
+                event_witnesses=witnesses,
             )
-        eligible_events, witnesses = self._event_eligibility(compiled, scope_id=scope_id)
-        return self._replace(
-            compiled, eligible_events=frozenset(eligible_events), event_witnesses=witnesses
-        )
+        return self._replace(compiled, eligible_events=frozenset())
 
     # ---- 时间 -----------------------------------------------------------
 
@@ -326,12 +350,15 @@ class MemoryQueryCompiler:
         filter_types = parse(request.filters.media_types)
         if isinstance(filter_types, str):
             return filter_types
-        if modalities and filter_types and {str(item) for item in modalities} != {
-            str(item) for item in filter_types
-        }:
-            return "conflicting_media_filters"
+        if modalities and filter_types:
+            allowed = set(filter_types)
+            unique = tuple(dict.fromkeys(item for item in modalities if item in allowed))
+            if not unique:
+                return "conflicting_media_filters"
+            return unique
         unique = tuple(dict.fromkeys([*modalities, *filter_types]))
-        return unique or (MediaType.IMAGE,)
+        # 两者都省略：按本轮已接入的 image/video 执行；text/audio 仍由 unsupported 拒绝。
+        return unique or (MediaType.IMAGE, MediaType.VIDEO)
 
     # ---- 人物与资格 ------------------------------------------------------
 
@@ -383,6 +410,9 @@ class MemoryQueryCompiler:
         for asset in candidates:
             if scope_id and asset.scope_id != scope_id:
                 continue
+            # image 表示原始图片来源，不含派生视频帧；关键帧不是独立资产候选。
+            if asset.parent_asset_id or asset.derived_kind:
+                continue
             if asset.media_type not in allowed_media:
                 continue
             if compiled.time is not None and request.filters.time_strict:
@@ -430,6 +460,49 @@ class MemoryQueryCompiler:
                 eligible.add(document.event_id)
                 witnesses[document.event_id] = rows
         return eligible, witnesses
+
+    def _video_eligibility(
+        self, compiled: CompiledQuery, *, scope_id: str
+    ) -> tuple[frozenset[str] | None, frozenset[str] | None, Mapping[str, tuple[str, ...]]]:
+        """源视频/当前组资格；``same_segment`` 必须由真实定位区间内的片段支持。"""
+        if self._video is None:
+            return frozenset(), frozenset(), {}
+        request = compiled.request
+        roots: set[str] = set()
+        groups: set[str] = set()
+        witnesses: dict[str, tuple[str, ...]] = {}
+        for asset in self._assets.list_by_scope(scope_id or None, ELIGIBILITY_SCAN_LIMIT):
+            if asset.media_type is not MediaType.VIDEO or asset.parent_asset_id:
+                continue
+            if scope_id and asset.scope_id != scope_id:
+                continue
+            if compiled.time is not None and request.filters.time_strict:
+                if within_time_bounds(compiled.time.bounds, asset.captured_at) is not True:  # type: ignore[arg-type]
+                    continue
+            if request.filters.place and request.filters.place_strict:
+                resolved = self._places.get(asset.id)
+                if resolved is None or not place_admin_matches(
+                    request.filters.place, resolved, self._aliases
+                ):
+                    continue
+            roots.add(asset.id)
+            root = self._video.read_video_memory_record(asset.id, asset.id)
+            if not isinstance(root, Mapping):
+                continue
+            for group in root.get("groups") or ():
+                if not isinstance(group, Mapping):
+                    continue
+                group_id = str(group.get("group_id") or "")
+                if not group_id:
+                    continue
+                if request.condition_scope is ConditionScope.SAME_SEGMENT:
+                    # 只有真实落在该组记录区间内的片段才算 witness；不按“最近一帧”补。
+                    rows = _segments_in_group_span(root, group)
+                    if not rows:
+                        continue
+                    witnesses[group_id] = rows
+                groups.add(group_id)
+        return frozenset(roots), frozenset(groups), witnesses
 
     def _event_matches(
         self,
@@ -574,6 +647,39 @@ class MemoryQueryCompiler:
         from dataclasses import replace
 
         return replace(compiled, **changes)
+
+
+def _as_float(value: object) -> float | None:
+    try:
+        return float(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _segments_in_group_span(
+    root: Mapping[str, object], group: Mapping[str, object]
+) -> tuple[str, ...]:
+    """只按真实视频秒数判断片段是否落在组记录区间内，不做“最近一帧”推断。"""
+    first = _as_float(group.get("first_frame_sec"))
+    last = _as_float(group.get("last_frame_sec"))
+    if first is None or last is None:
+        return ()
+    rows: list[str] = []
+    segments = root.get("segments")
+    if not isinstance(segments, Sequence):
+        return ()
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            continue
+        start = _as_float(segment.get("video_start_sec"))
+        end = _as_float(segment.get("video_end_sec"))
+        if start is None or end is None:
+            continue
+        if start >= first - 0.001 and end <= last + 0.001:
+            segment_id = str(segment.get("segment_id") or "")
+            if segment_id:
+                rows.append(segment_id)
+    return tuple(dict.fromkeys(rows))
 
 
 def _member_media_ok(media_type: str, allowed: Sequence[MediaType]) -> bool:

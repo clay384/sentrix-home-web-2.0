@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sentrix.application.memories.read_memory_view import EventReadView, ReadMemoryViews
 from sentrix.application.memories.search_events import SearchEventDocuments
@@ -24,18 +24,33 @@ from sentrix.application.retrieval.compile_memory_query import (
     MemoryQueryCompiler,
 )
 from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, RetrieveEvidence
+from sentrix.application.retrieval.search_video_memories import (
+    SearchVideoMemories,
+    VideoCandidate,
+    VideoRecallResult,
+)
 from sentrix.domain.media.capture_time import within_time_bounds
-from sentrix.domain.media.memory_refs import MemoryObjectRef, ObjectKind
+from sentrix.domain.media.memory_refs import (
+    IMAGE_ASSET,
+    VIDEO_ASSET,
+    VIDEO_KEYFRAME,
+    MemoryObjectRef,
+    ObjectKind,
+)
 from sentrix.domain.media.models import MediaType, Observation
 from sentrix.domain.media.ports import AssetRepository, ObservationRepository
 from sentrix.domain.memories.events import EventDocument
 from sentrix.domain.memories.ports import EventRepository
 from sentrix.domain.places.matching import place_admin_matches
+from sentrix.domain.retrieval.fusion import DEFAULT_CHANNEL_WEIGHTS, fuse
 from sentrix.domain.retrieval.lexical import normalize_text
 from sentrix.domain.retrieval.memory_search import (
+    MAX_LIMIT,
+    RANKING_PROTOCOL_VERSION,
     ChannelReport,
     ChannelStatus,
     ConditionScope,
+    RankingDetail,
     SearchGranularity,
     SearchHit,
     SearchRequest,
@@ -43,6 +58,7 @@ from sentrix.domain.retrieval.memory_search import (
     decode_continuation,
     encode_continuation,
 )
+from sentrix.domain.retrieval.models import CandidateHit
 from sentrix.domain.retrieval.ports import LexicalSearch
 from sentrix.infrastructure.persistence.repositories.scope_versions import SqliteScopeVersions
 
@@ -81,6 +97,7 @@ class SearchMemories:
         versions: SqliteScopeVersions,
         compiler: MemoryQueryCompiler,
         assets: AssetRepository,
+        video: SearchVideoMemories | None = None,
     ) -> None:
         self._retrieval = retrieval
         self._lexical = lexical
@@ -91,6 +108,7 @@ class SearchMemories:
         self._versions = versions
         self._compiler = compiler
         self._assets = assets
+        self._video = video
 
     def execute(
         self, request: SearchRequest, *, scope_id: str, graph_enabled: bool = False
@@ -142,16 +160,44 @@ class SearchMemories:
 
     # ---- 公共 -------------------------------------------------------------
 
-    def _offset(self, compiled: CompiledQuery) -> tuple[int, int | None]:
-        return decode_continuation(
-            compiled.request.continuation, query_hash=compiled.request.query_hash()
+    def _generations(self, scope_id: str) -> tuple[int | None, int | None]:
+        try:
+            version = self._versions.get(scope_id)
+        except Exception:  # noqa: BLE001 - 读代际失败不阻断检索；令牌少一层绑定
+            return None, None
+        generations = dict(getattr(version, "index_generations", {}) or {})
+        return (
+            int(getattr(version, "content_generation", 0) or 0),
+            int(generations.get("memory_source_search", 0) or 0),
         )
 
-    def _continuation(self, compiled: CompiledQuery, offset: int, pool: int) -> str:
+    def _offset(self, compiled: CompiledQuery, scope_id: str) -> tuple[int, int | None]:
+        content_generation, index_generation = self._generations(scope_id)
+        return decode_continuation(
+            compiled.request.continuation,
+            query_hash=compiled.request.query_hash(),
+            scope_id=scope_id,
+            granularity=compiled.request.granularity.value,
+            modalities=compiled.request.effective_modalities,
+            ranking_protocol=RANKING_PROTOCOL_VERSION,
+            content_generation=content_generation,
+            index_generation=index_generation,
+        )
+
+    def _continuation(
+        self, compiled: CompiledQuery, offset: int, pool: int, scope_id: str
+    ) -> str:
+        content_generation, index_generation = self._generations(scope_id)
         return encode_continuation(
             offset=offset,
             query_hash=compiled.request.query_hash(),
             candidate_pool=pool,
+            scope_id=scope_id,
+            granularity=compiled.request.granularity.value,
+            modalities=compiled.request.effective_modalities,
+            ranking_protocol=RANKING_PROTOCOL_VERSION,
+            content_generation=content_generation,
+            index_generation=index_generation,
         )
 
     def _invalid_continuation(self, compiled: CompiledQuery, error: ValueError) -> SearchResult:
@@ -190,8 +236,12 @@ class SearchMemories:
     def _semantic_assets(
         self, compiled: CompiledQuery, *, scope_id: str, graph_enabled: bool
     ) -> SearchResult:
+        if MediaType.VIDEO in compiled.media:
+            return self._semantic_unified_assets(
+                compiled, scope_id=scope_id, graph_enabled=graph_enabled
+            )
         try:
-            offset, _pool = self._offset(compiled)
+            offset, _pool = self._offset(compiled, scope_id)
         except ValueError as error:
             return self._invalid_continuation(compiled, error)
         request = compiled.request
@@ -263,7 +313,7 @@ class SearchMemories:
             continuation=(
                 ""
                 if exhausted
-                else self._continuation(compiled, offset + len(window), len(allowed))
+                else self._continuation(compiled, offset + len(window), len(allowed), scope_id)
             ),
             coverage=coverage,
         )
@@ -271,8 +321,10 @@ class SearchMemories:
     # ---- 资产：纯条件 -----------------------------------------------------
 
     def _condition_assets(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        if MediaType.VIDEO in compiled.media:
+            return self._condition_unified_assets(compiled, scope_id=scope_id)
         try:
-            offset, _pool = self._offset(compiled)
+            offset, _pool = self._offset(compiled, scope_id)
         except ValueError as error:
             return self._invalid_continuation(compiled, error)
         candidates = self._compiler.scope_assets(scope_id)
@@ -331,7 +383,7 @@ class SearchMemories:
             continuation=(
                 ""
                 if exhausted
-                else self._continuation(compiled, offset + len(window), len(hits))
+                else self._continuation(compiled, offset + len(window), len(hits), scope_id)
             ),
             coverage=coverage,
         )
@@ -339,8 +391,10 @@ class SearchMemories:
     # ---- 资产：exact ------------------------------------------------------
 
     def _exact_assets(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        if MediaType.VIDEO in compiled.media:
+            return self._exact_unified_assets(compiled, scope_id=scope_id)
         try:
-            offset, _pool = self._offset(compiled)
+            offset, _pool = self._offset(compiled, scope_id)
         except ValueError as error:
             return self._invalid_continuation(compiled, error)
         fetch_limit = max(400, compiled.request.limit * 40)
@@ -412,7 +466,7 @@ class SearchMemories:
             continuation=(
                 ""
                 if exhausted
-                else self._continuation(compiled, offset + len(window), len(hits))
+                else self._continuation(compiled, offset + len(window), len(hits), scope_id)
             ),
             coverage=coverage,
         )
@@ -420,8 +474,10 @@ class SearchMemories:
     # ---- 事件：语义 -------------------------------------------------------
 
     def _semantic_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        if MediaType.VIDEO in compiled.media:
+            return self._semantic_unified_events(compiled, scope_id=scope_id)
         try:
-            offset, _pool = self._offset(compiled)
+            offset, _pool = self._offset(compiled, scope_id)
         except ValueError as error:
             return self._invalid_continuation(compiled, error)
         request = compiled.request
@@ -483,7 +539,7 @@ class SearchMemories:
             continuation=(
                 ""
                 if exhausted
-                else self._continuation(compiled, offset + len(window), len(hits))
+                else self._continuation(compiled, offset + len(window), len(hits), scope_id)
             ),
             coverage=coverage,
         )
@@ -491,8 +547,10 @@ class SearchMemories:
     # ---- 事件：纯条件 -----------------------------------------------------
 
     def _condition_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        if MediaType.VIDEO in compiled.media:
+            return self._condition_unified_events(compiled, scope_id=scope_id)
         try:
-            offset, _pool = self._offset(compiled)
+            offset, _pool = self._offset(compiled, scope_id)
         except ValueError as error:
             return self._invalid_continuation(compiled, error)
         views: list[EventReadView] = []
@@ -549,7 +607,7 @@ class SearchMemories:
             continuation=(
                 ""
                 if exhausted
-                else self._continuation(compiled, offset + len(window), len(hits))
+                else self._continuation(compiled, offset + len(window), len(hits), scope_id)
             ),
             coverage=coverage,
         )
@@ -557,8 +615,10 @@ class SearchMemories:
     # ---- 事件：exact ------------------------------------------------------
 
     def _exact_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        if MediaType.VIDEO in compiled.media:
+            return self._exact_unified_events(compiled, scope_id=scope_id)
         try:
-            offset, _pool = self._offset(compiled)
+            offset, _pool = self._offset(compiled, scope_id)
         except ValueError as error:
             return self._invalid_continuation(compiled, error)
         needle = normalize_text(compiled.query)
@@ -627,10 +687,426 @@ class SearchMemories:
             continuation=(
                 ""
                 if exhausted
-                else self._continuation(compiled, offset + len(window), len(hits))
+                else self._continuation(compiled, offset + len(window), len(hits), scope_id)
             ),
             coverage=coverage,
         )
+
+    # ---- 统一 image + video -------------------------------------------------
+
+    def _image_eligible(self, compiled: CompiledQuery) -> frozenset[str] | None:
+        """把混合资格集合收窄到**原始图片**：视频根与派生关键帧不进入 image 通道。"""
+        if compiled.eligible_assets is None:
+            return None
+        ids = sorted(compiled.eligible_assets)
+        eligible: set[str] = set()
+        for start in range(0, len(ids), 900):
+            assets = self._assets.get_many(ids[start : start + 900])
+            eligible.update(
+                asset_id
+                for asset_id, asset in assets.items()
+                if asset.media_type is MediaType.IMAGE
+                and not asset.parent_asset_id
+                and not asset.derived_kind
+            )
+        return frozenset(eligible)
+
+    def _image_subresult(
+        self, compiled: CompiledQuery, *, scope_id: str, mode: str, event: bool = False
+    ) -> list[SearchHit]:
+        """以 image-only 副本复用现有图片基线，只取全部候选（不分页）。"""
+        request = replace(
+            compiled.request,
+            modalities=("image",),
+            continuation="",
+            limit=MAX_LIMIT,
+            filters=replace(compiled.request.filters, media_types=()),
+        )
+        image_compiled = replace(
+            compiled,
+            request=request,
+            media=(MediaType.IMAGE,),
+            eligible_assets=self._image_eligible(compiled),
+            exact_field_types=request.exact_field_types() if mode == "exact" else (),
+        )
+        if event:
+            if mode == "exact":
+                result = self._exact_events(image_compiled, scope_id=scope_id)
+            elif mode == "condition":
+                result = self._condition_events(image_compiled, scope_id=scope_id)
+            else:
+                result = self._semantic_events(image_compiled, scope_id=scope_id)
+        elif mode == "exact":
+            result = self._exact_assets(image_compiled, scope_id=scope_id)
+        elif mode == "condition":
+            result = self._condition_assets(image_compiled, scope_id=scope_id)
+        else:
+            result = self._semantic_assets(image_compiled, scope_id=scope_id, graph_enabled=False)
+        return list(result.hits)
+
+    @staticmethod
+    def _rank_details(channels: Mapping[str, int]) -> tuple[RankingDetail, ...]:
+        return tuple(
+            RankingDetail(
+                channel=channel,
+                rank=int(rank),
+                weight=float(DEFAULT_CHANNEL_WEIGHTS.get(channel, 1.0)),
+                contribution=float(DEFAULT_CHANNEL_WEIGHTS.get(channel, 1.0)) / (60 + int(rank)),
+            )
+            for channel, rank in sorted(channels.items())
+            if int(rank) > 0
+        )
+
+    @staticmethod
+    def _object_dedupe(hits: Sequence[SearchHit]) -> list[SearchHit]:
+        unique: list[SearchHit] = []
+        seen: set[str] = set()
+        for hit in hits:
+            key = hit.ref.key()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(hit)
+        return unique
+
+    def _video_hit(self, candidate: VideoCandidate) -> SearchHit:
+        return SearchHit(
+            ref=candidate.ref,
+            score=float(candidate.score),
+            channels=dict(candidate.channels),
+            matched_fields=candidate.matched_fields,
+            content=dict(candidate.content),
+            related=candidate.related,
+            match_location=candidate.match_location,
+            ranking_details=candidate.ranking_details,
+        )
+
+    def _chart_result(
+        self,
+        compiled: CompiledQuery,
+        *,
+        scope_id: str,
+        offset: int,
+        hits: Sequence[SearchHit],
+        channels: Sequence[ChannelReport],
+        extra_coverage: Mapping[str, object] | None = None,
+    ) -> SearchResult:
+        request = compiled.request
+        unique = [
+            hit if hit.ranking_details else replace(hit, ranking_details=self._rank_details(hit.channels))
+            for hit in self._object_dedupe(hits)
+        ]
+        window = unique[offset : offset + request.limit]
+        exhausted = offset + len(window) >= len(unique)
+        coverage = self._base_coverage(compiled, scope_id=scope_id)
+        coverage["execution_complete"] = all(
+            item.status is ChannelStatus.OK for item in channels
+        )
+        coverage["search_partial"] = not coverage["execution_complete"]
+        coverage.update(dict(extra_coverage or {}))
+        coverage["candidate_pool_exhausted"] = exhausted
+        coverage["no_match"] = not unique
+        return SearchResult(
+            request=request,
+            hits=tuple(window),
+            channels=tuple(channels),
+            candidate_count=len(unique),
+            returned=len(window),
+            has_more=not exhausted,
+            continuation=(
+                ""
+                if exhausted
+                else self._continuation(compiled, offset + len(window), len(unique), scope_id)
+            ),
+            coverage=coverage,
+        )
+
+    def _semantic_unified_assets(
+        self, compiled: CompiledQuery, *, scope_id: str, graph_enabled: bool
+    ) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled, scope_id)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        request = compiled.request
+        media = set(compiled.media)
+        channel_hits: dict[str, list[CandidateHit]] = {}
+        image_hits: dict[str, SearchHit] = {}
+        video_hits: dict[str, VideoCandidate] = {}
+        reports: list[ChannelReport] = []
+        if MediaType.IMAGE in media:
+            result = self._retrieval.execute(
+                EvidenceRequest(
+                    text=request.query.strip(),
+                    scope_id=scope_id or None,
+                    limit=max(1, request.limit) * 4,
+                    graph_enabled=graph_enabled,
+                    media_types=(),
+                    time_bounds=None,
+                    place="",
+                    eligible_asset_ids=self._image_eligible(compiled),
+                    conditions=(),
+                )
+            )
+            reports.extend(
+                ChannelReport(
+                    trace.channel,
+                    _STATUS.get(str(trace.status), ChannelStatus.ERROR),
+                    candidate_count=trace.candidate_count,
+                    backend=trace.backend,
+                    reason=trace.reason,
+                )
+                for trace in result.channel_trace
+            )
+            for candidate in result.hits:
+                view = self._views.asset(candidate.asset_id, scope_id=scope_id)
+                if view is None or not self._asset_passes(compiled, view):
+                    continue
+                if view.ref.resolved_source_kind != IMAGE_ASSET:
+                    continue
+                image_hits[candidate.asset_id] = SearchHit(
+                    ref=view.ref,
+                    score=float(candidate.score),
+                    channels=dict(candidate.channels),
+                    evidence_refs=self._asset_evidence(view),
+                    content=self._asset_content(view),
+                    related=view.event_refs,
+                )
+                for channel, rank in candidate.channels.items():
+                    channel_hits.setdefault(channel, []).append(
+                        CandidateHit(
+                            candidate.asset_id,
+                            channel,
+                            int(rank),
+                            float(candidate.raw_scores.get(channel, 0.0)),
+                        )
+                    )
+        if MediaType.VIDEO in media and self._video is not None:
+            video_result = self._video.asset_hits(
+                compiled, scope_id=scope_id, limit=max(1, request.limit) * 4
+            )
+            reports.extend(video_result.channels)
+            for candidate in video_result.hits:
+                video_hits[candidate.ref.object_id] = candidate
+                for channel, rank in candidate.channels.items():
+                    channel_hits.setdefault(channel, []).append(
+                        CandidateHit(candidate.ref.object_id, channel, int(rank), 0.0, score_kind="rank")
+                    )
+        if not channel_hits:
+            return self._chart_result(
+                compiled,
+                scope_id=scope_id,
+                offset=offset,
+                hits=(),
+                channels=reports
+                or (ChannelReport("capability", ChannelStatus.NOT_RUN, reason="no_channels"),),
+                extra_coverage={"search_partial": True},
+            )
+        fused = fuse(
+            channel_hits,
+            channel_weights={**DEFAULT_CHANNEL_WEIGHTS, "graph": 0.5},
+        )
+        ordered: list[SearchHit] = []
+        for candidate in fused:
+            if candidate.asset_id in video_hits:
+                video = video_hits[candidate.asset_id]
+                ordered.append(
+                    SearchHit(
+                        ref=video.ref,
+                        score=float(candidate.score),
+                        channels=dict(candidate.channels),
+                        matched_fields=video.matched_fields,
+                        content=dict(video.content),
+                        related=video.related,
+                        match_location=video.match_location,
+                        ranking_details=self._rank_details(candidate.channels),
+                    )
+                )
+            elif candidate.asset_id in image_hits:
+                base = image_hits[candidate.asset_id]
+                ordered.append(
+                    replace(
+                        base,
+                        score=float(candidate.score),
+                        channels=dict(candidate.channels),
+                        ranking_details=self._rank_details(candidate.channels),
+                    )
+                )
+        return self._chart_result(
+            compiled,
+            scope_id=scope_id,
+            offset=offset,
+            hits=ordered,
+            channels=reports,
+            extra_coverage={"search_partial": any(
+                item.status in {ChannelStatus.DEGRADED, ChannelStatus.ERROR} for item in reports
+            )},
+        )
+
+    def _semantic_unified_events(
+        self, compiled: CompiledQuery, *, scope_id: str
+    ) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled, scope_id)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        request = compiled.request
+        media = set(compiled.media)
+        channel_hits: dict[str, list[CandidateHit]] = {}
+        image_hits: dict[str, SearchHit] = {}
+        video_hits: dict[str, VideoCandidate] = {}
+        reports: list[ChannelReport] = []
+        if MediaType.IMAGE in media:
+            detail_ranks = self._member_detail_ranks(request.query, scope_id, request.limit)
+            outcome = self._event_search.search(
+                query=request.query,
+                scope_id=scope_id,
+                limit=max(request.limit * 4, 20),
+                member_detail_ranks=detail_ranks,
+                eligible_event_ids=compiled.eligible_events,
+                modalities=frozenset({"image"}),
+            )
+            reports.extend(
+                ChannelReport(
+                    item.channel,
+                    _STATUS.get(item.status, ChannelStatus.ERROR),
+                    candidate_count=item.candidate_count,
+                    backend=item.backend,
+                    reason=item.reason,
+                )
+                for item in outcome.channels
+            )
+            for result in outcome.results:
+                view = self._views.event(result.event_id, scope_id=scope_id)
+                if view is None or not self._event_passes(compiled, view):
+                    continue
+                image_hits[result.event_id] = SearchHit(
+                    ref=view.ref,
+                    score=float(result.score),
+                    channels=dict(result.rank_by_channel),
+                    matched_fields=tuple(
+                        dict.fromkeys(
+                            (*result.matched_fields, *self._event_witness_fields(compiled, result.event_id))
+                        )
+                    ),
+                    evidence_refs=result.evidence_refs,
+                    content=self._event_content(view, result.matched_observation_ids),
+                    related=self._event_related(view),
+                )
+                for channel, rank in result.rank_by_channel.items():
+                    channel_hits.setdefault(channel, []).append(
+                        CandidateHit(result.event_id, channel, int(rank), 0.0, score_kind="rank")
+                    )
+        if MediaType.VIDEO in media and self._video is not None:
+            video_result = self._video.event_hits(
+                compiled, scope_id=scope_id, limit=max(request.limit * 4, 20)
+            )
+            reports.extend(video_result.channels)
+            for candidate in video_result.hits:
+                video_hits[candidate.ref.object_id] = candidate
+                for channel, rank in candidate.channels.items():
+                    channel_hits.setdefault(channel, []).append(
+                        CandidateHit(candidate.ref.object_id, channel, int(rank), 0.0, score_kind="rank")
+                    )
+        if not channel_hits:
+            return self._chart_result(
+                compiled,
+                scope_id=scope_id,
+                offset=offset,
+                hits=(),
+                channels=reports
+                or (ChannelReport("capability", ChannelStatus.NOT_RUN, reason="no_channels"),),
+                extra_coverage={"search_partial": True},
+            )
+        fused = fuse(channel_hits)
+        ordered: list[SearchHit] = []
+        for candidate in fused:
+            if candidate.asset_id in video_hits:
+                video = video_hits[candidate.asset_id]
+                ordered.append(
+                    SearchHit(
+                        ref=video.ref,
+                        score=float(candidate.score),
+                        channels=dict(candidate.channels),
+                        matched_fields=video.matched_fields,
+                        content=dict(video.content),
+                        related=video.related,
+                        match_location=video.match_location,
+                        ranking_details=self._rank_details(candidate.channels),
+                    )
+                )
+            elif candidate.asset_id in image_hits:
+                base = image_hits[candidate.asset_id]
+                ordered.append(
+                    replace(
+                        base,
+                        score=float(candidate.score),
+                        channels=dict(candidate.channels),
+                        ranking_details=self._rank_details(candidate.channels),
+                    )
+                )
+        return self._chart_result(
+            compiled,
+            scope_id=scope_id,
+            offset=offset,
+            hits=ordered,
+            channels=reports,
+            extra_coverage={"search_partial": any(
+                item.status in {ChannelStatus.DEGRADED, ChannelStatus.ERROR} for item in reports
+            )},
+        )
+
+    def _merge_video_fixed(
+        self,
+        compiled: CompiledQuery,
+        *,
+        scope_id: str,
+        mode: str,
+        event: bool,
+    ) -> SearchResult:
+        try:
+            offset, _pool = self._offset(compiled, scope_id)
+        except ValueError as error:
+            return self._invalid_continuation(compiled, error)
+        media = set(compiled.media)
+        hits: list[SearchHit] = []
+        reports: list[ChannelReport] = []
+        if MediaType.IMAGE in media:
+            hits.extend(
+                self._image_subresult(compiled, scope_id=scope_id, mode=mode, event=event)
+            )
+        if MediaType.VIDEO in media and self._video is not None:
+            if event and mode == "exact":
+                outcome = self._video.exact_event_hits(compiled, scope_id=scope_id, limit=MAX_LIMIT)
+            elif event:
+                outcome = self._video.condition_event_hits(compiled, scope_id=scope_id, limit=MAX_LIMIT)
+            elif mode == "exact":
+                outcome = self._video.exact_asset_hits(compiled, scope_id=scope_id, limit=MAX_LIMIT)
+            else:
+                outcome = self._video.condition_asset_hits(compiled, scope_id=scope_id, limit=MAX_LIMIT)
+            reports.extend(outcome.channels)
+            hits.extend(self._video_hit(item) for item in outcome.hits)
+        hits.sort(key=lambda item: (-item.score, item.ref.object_id))
+        return self._chart_result(
+            compiled,
+            scope_id=scope_id,
+            offset=offset,
+            hits=hits,
+            channels=reports
+            or (ChannelReport("conditions", ChannelStatus.OK, candidate_count=len(hits), backend="mixed"),),
+        )
+
+    def _exact_unified_assets(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        return self._merge_video_fixed(compiled, scope_id=scope_id, mode="exact", event=False)
+
+    def _condition_unified_assets(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        return self._merge_video_fixed(compiled, scope_id=scope_id, mode="condition", event=False)
+
+    def _exact_unified_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        return self._merge_video_fixed(compiled, scope_id=scope_id, mode="exact", event=True)
+
+    def _condition_unified_events(self, compiled: CompiledQuery, *, scope_id: str) -> SearchResult:
+        return self._merge_video_fixed(compiled, scope_id=scope_id, mode="condition", event=True)
 
     # ---- 判定辅助 ---------------------------------------------------------
 
@@ -641,6 +1117,12 @@ class SearchMemories:
         except ValueError:
             return False
         if media not in compiled.media:
+            return False
+        # 来源隔离：image 指原始图片来源，不含派生视频帧；video 才允许视频根与关键帧。
+        source_kind = view.ref.resolved_source_kind
+        if source_kind == VIDEO_KEYFRAME and MediaType.VIDEO not in compiled.media:
+            return False
+        if source_kind == VIDEO_ASSET and MediaType.VIDEO not in compiled.media:
             return False
         if compiled.eligible_assets is not None and view.ref.object_id not in compiled.eligible_assets:
             return False

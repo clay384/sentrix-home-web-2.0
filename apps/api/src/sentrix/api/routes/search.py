@@ -153,6 +153,9 @@ def _asset_allowed(
     time_bounds: tuple[datetime, datetime] | None,
     media_types: tuple[MediaType, ...],
 ) -> bool:
+    # image 交付的是原始图片来源；派生关键帧不是独立原图，不能当结果返回。
+    if asset.parent_asset_id or asset.derived_kind:
+        return False
     if media_types and asset.media_type not in media_types:
         return False
     return not (time_bounds is not None and within_time_bounds(time_bounds, asset.captured_at) is False)
@@ -251,6 +254,9 @@ def search_assets(
             # 向量还在、资产没了（scope 被删等）。产品硬约束第 5 条要求查询返回
             # **可打开的**原图，所以只能丢弃——但丢弃这件事必须留痕。
             log.warning("检索命中了一个已不存在的资产，已丢弃: %s", hit.asset_id)
+            continue
+        if asset.parent_asset_id or asset.derived_kind:
+            # 派生关键帧不是独立原图，不能作为检索结果交付。
             continue
         positions[hit.asset_id] = len(items)
         items.append(

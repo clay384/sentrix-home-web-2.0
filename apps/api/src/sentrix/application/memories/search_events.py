@@ -107,6 +107,7 @@ class SearchEventDocuments:
         limit: int = 20,
         member_detail_ranks: Mapping[str, int] | None = None,
         eligible_event_ids: frozenset[str] | None = None,
+        modalities: frozenset[str] = frozenset({"image"}),
     ) -> tuple[EventSearchResult, ...]:
         """兼容入口（timeline/REST）；状态与覆盖走 :meth:`search` 的 outcome。"""
         return self.search(
@@ -115,6 +116,7 @@ class SearchEventDocuments:
             limit=limit,
             member_detail_ranks=member_detail_ranks,
             eligible_event_ids=eligible_event_ids,
+            modalities=modalities,
         ).results
 
     def search(
@@ -125,14 +127,32 @@ class SearchEventDocuments:
         limit: int = 20,
         member_detail_ranks: Mapping[str, int] | None = None,
         eligible_event_ids: frozenset[str] | None = None,
+        modalities: frozenset[str] = frozenset({"image"}),
     ) -> EventSearchOutcome:
         """三路排名融合：event_fts / event_vector / member_detail。
 
         RRF 只消费名次，不把 FTS 分与余弦分直接相加。``member_detail_ranks`` 表达
         “资产细节命中后归入事件”的最佳名次；同一事件每通道最多一条排名。
+
+        **只服务图片事件文档。** 视频事件（group/scene）走共同词法投影
+        （``SearchVideoMemories``），因此 video-only 时这里明确 ``not_run``，而不是
+        返回一个“图片事件没有结果”的空榜；member_detail 也只读文本，不调用任何视觉通道。
         """
         text = query.strip()
         limit = max(1, int(limit))
+        if "image" not in modalities:
+            return EventSearchOutcome(
+                channels=(
+                    EventChannelReport("event_fts", "not_run", reason="video_events_use_source_index"),
+                    EventChannelReport("event_vector", "not_run", reason="video_events_use_source_index"),
+                    EventChannelReport("member_detail", "not_run", reason="video_events_use_source_index"),
+                ),
+                coverage={
+                    "execution_complete": False,
+                    "reason": "video_events_use_source_index",
+                    "no_match": True,
+                },
+            )
         if eligible_event_ids is not None and not eligible_event_ids:
             return EventSearchOutcome(
                 channels=(

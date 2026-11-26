@@ -1,6 +1,8 @@
 """统一记忆搜索契约：一个入口，``granularity=event/asset``。
 
-本轮只实现图片；未来视频/音频/文本沿用同一对象与条件形状，但不在这里放空 provider。
+本轮接入 ``image`` 与 ``video``：``image`` 指原始图片来源（不含派生视频帧），``video``
+包括原视频及其帧/组/转写；视频音轨不等于独立的 ``audio`` 模态。未接入的
+``text``/``audio`` 继续明确拒绝，不在这里放空 provider。
 
 几条硬规则：
 
@@ -49,13 +51,18 @@ class ChannelStatus(StrEnum):
 
 
 SEARCH_PROTOCOL_VERSION = "image-search-v1"
+#: 排序协议版本。续页令牌绑定它；协议变更后旧令牌必须报 continuation_stale。
+RANKING_PROTOCOL_VERSION = "unified-rrf-v1"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
-#: 本轮接入的模态。未列出的类型明确拒绝，不返回空。
-SUPPORTED_MODALITIES = frozenset({"image"})
+#: 本轮接入的模态。``image`` 是原始图片，``video`` 含原视频及其帧/组/转写。
+#: 未列出的类型（text/audio）明确拒绝，不返回空。
+SUPPORTED_MODALITIES = frozenset({"image", "video"})
+#: 省略 modalities 时按已接入模态执行。
+DEFAULT_MODALITIES = ("image", "video")
 SUPPORTED_GRANULARITIES = frozenset({"event", "asset"})
 SUPPORTED_MATCH = frozenset({"semantic", "exact"})
-SUPPORTED_CONDITION_SCOPES = frozenset({"same_asset", "event_members"})
+SUPPORTED_CONDITION_SCOPES = frozenset({"same_asset", "event_members", "same_segment"})
 
 def _unique(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item for item in values if item))
@@ -86,6 +93,28 @@ EVENT_EXACT_FIELD_TYPES: frozenset[str] = frozenset(
     {"summary", "content", "participant", "physical_place", "member_text", "scene", "person"}
 )
 
+#: 视频字段公开名 → ``memory_source_search.field_type``。视频共同词法投影里
+#: group 描述/OCR/转写、整片描述与片段转写是**分开的列**，不能把整片混合 caption
+#: 冒充成某个组或片段的原文。只列真实可执行项。
+VIDEO_FIELD_SOURCES: Mapping[str, tuple[str, ...]] = {
+    "group_caption": ("group_caption",),
+    "group_short_caption": ("group_short_caption",),
+    "group_ocr": ("group_ocr", "video_ocr"),
+    "group_tags": ("group_tags", "video_tags"),
+    "group_entities": ("group_entities", "video_entities"),
+    "video_caption": ("video_caption", "group_caption"),
+    "video_short_caption": ("video_short_caption", "group_short_caption"),
+    "video_ocr": ("video_ocr", "group_ocr"),
+    "video_tags": ("video_tags", "group_tags"),
+    "video_entities": ("video_entities", "group_entities"),
+    "transcript": ("group_transcript", "video_transcript", "segment_transcript"),
+    "speech": ("segment_transcript", "group_transcript"),
+}
+VIDEO_EXACT_FIELD_TYPES: frozenset[str] = frozenset(VIDEO_FIELD_SOURCES)
+VIDEO_FIELD_TYPES = _unique(
+    tuple(field_type for values in VIDEO_FIELD_SOURCES.values() for field_type in values)
+)
+
 #: ``content_sources`` 只映射到真实存在的字段白名单；没有独立语义空间。
 CONTENT_SOURCE_FIELDS: Mapping[str, tuple[str, ...]] = {
     "caption": ("caption",),
@@ -101,10 +130,48 @@ CONTENT_SOURCE_FIELDS: Mapping[str, tuple[str, ...]] = {
         tuple(field_type for values in EXACT_FIELD_TYPES.values() for field_type in values)
         + tuple(EVENT_EXACT_FIELD_TYPES)
     ),
+    # 视频来源：共同词法投影里真实存在的列；整片混合 caption 不能冒充片段原文。
+    "group_description": ("group_caption", "group_short_caption"),
+    "group_ocr": ("group_ocr", "video_ocr"),
+    "group_tags": ("group_tags", "video_tags"),
+    "group_entities": ("group_entities", "video_entities"),
+    "transcript": ("group_transcript", "video_transcript", "segment_transcript"),
+    "speech": ("segment_transcript", "group_transcript"),
+    "video_caption": ("video_caption", "group_caption"),
+    "video_ocr": ("video_ocr", "group_ocr"),
 }
+#: 只有视频来源才能执行的 content_sources；image-only 请求里明确拒绝。
+VIDEO_CONTENT_SOURCES = frozenset(
+    {
+        "group_description",
+        "group_ocr",
+        "group_tags",
+        "group_entities",
+        "transcript",
+        "speech",
+        "video_caption",
+        "video_ocr",
+    }
+)
 #: 这些来源没有独立向量空间，semantic + 限定字段无法真正隔离执行。
 ISOLATED_SEMANTIC_SOURCES = frozenset(
-    {"ocr", "tags", "entities", "short_caption", "detail_caption", "person_occurrence", "person"}
+    {
+        "ocr",
+        "tags",
+        "entities",
+        "short_caption",
+        "detail_caption",
+        "person_occurrence",
+        "person",
+        "group_description",
+        "group_ocr",
+        "group_tags",
+        "group_entities",
+        "transcript",
+        "speech",
+        "video_caption",
+        "video_ocr",
+    }
 )
 
 
@@ -178,7 +245,21 @@ class SearchRequest:
 
     @property
     def effective_modalities(self) -> tuple[str, ...]:
-        return self.modalities or ("image",)
+        """``modalities`` 与历史 ``filters.media_types`` 的约束交集。
+
+        两者同时给出时取交集；空交集由 :meth:`unsupported` 报明确冲突。都省略时按
+        已接入的 image/video 执行。
+        """
+        modalities = tuple(dict.fromkeys(item for item in self.modalities if item))
+        filtered = tuple(dict.fromkeys(item for item in self.filters.media_types if item))
+        if not modalities and not filtered:
+            return DEFAULT_MODALITIES
+        if not filtered:
+            return modalities
+        if not modalities:
+            return filtered
+        allowed = set(filtered)
+        return tuple(item for item in modalities if item in allowed)
 
     def unsupported(self) -> tuple[str, ...]:
         problems: list[str] = []
@@ -186,20 +267,36 @@ class SearchRequest:
             problems.append(f"unsupported_match:{self.match.value}")
         if self.condition_scope.value not in SUPPORTED_CONDITION_SCOPES:
             problems.append(f"unsupported_condition_scope:{self.condition_scope.value}")
-        for modality in (*self.effective_modalities, *self.filters.media_types):
+        resolved = self.effective_modalities
+        if self.modalities and self.filters.media_types and not resolved:
+            problems.append("conflicting_media_filters")
+        for modality in (*self.modalities, *self.filters.media_types):
             if modality not in SUPPORTED_MODALITIES:
                 problems.append(f"unsupported_modality:{modality}")
+        if self.condition_scope is ConditionScope.SAME_SEGMENT:
+            if self.granularity is SearchGranularity.ASSET:
+                problems.append("unsupported_condition_scope:same_segment_requires_event")
+            if "video" not in resolved:
+                problems.append("unsupported_condition_scope:same_segment_without_video")
         if self.filters.time_role not in {"capture", "occurrence"}:
             problems.append(f"unsupported_time_role:{self.filters.time_role}")
         if self.granularity is SearchGranularity.ASSET and self.filters.time_role == "occurrence":
             # 资产级没有明确发生时间字段，不能退回 captured_at 冒充。
             problems.append("unsupported_asset_occurrence_time")
         for item in self.filters.fields:
-            if item not in EXACT_FIELD_TYPES and item not in EVENT_EXACT_FIELD_TYPES:
+            if (
+                item not in EXACT_FIELD_TYPES
+                and item not in EVENT_EXACT_FIELD_TYPES
+                and item not in VIDEO_EXACT_FIELD_TYPES
+            ):
                 problems.append(f"unsupported_field:{item}")
+            elif item in VIDEO_EXACT_FIELD_TYPES and "video" not in resolved:
+                problems.append(f"unsupported_field_without_video:{item}")
         for item in self.content_sources:
             if item not in CONTENT_SOURCE_FIELDS:
                 problems.append(f"unsupported_content_source:{item}")
+            elif item in VIDEO_CONTENT_SOURCES and "video" not in resolved:
+                problems.append(f"unsupported_content_source_without_video:{item}")
         if self.match is MatchMode.SEMANTIC and (self.content_sources or self.filters.fields):
             # 当前没有按字段隔离的语义向量空间；拿混合向量伪装 OCR/人物专搜是错的。
             problems.append("unsupported_semantic_field_space")
@@ -225,10 +322,40 @@ class SearchRequest:
                     field_type
                     for item in self.content_sources
                     for field_type in CONTENT_SOURCE_FIELDS.get(item, ())
+                    if field_type not in VIDEO_FIELD_TYPES
                 )
             )
         if not groups:
             return _unique(tuple(field_type for values in EXACT_FIELD_TYPES.values() for field_type in values))
+        if len(groups) == 1:
+            return _unique(groups[0])
+        allowed = set(groups[0]).intersection(*[set(group) for group in groups[1:]])
+        return tuple(sorted(allowed))
+
+    def video_field_types(self) -> tuple[str, ...]:
+        """公开 exact/字段条件在视频共同词法投影里要扫的列。"""
+        groups: list[tuple[str, ...]] = []
+        if self.filters.fields:
+            groups.append(
+                tuple(
+                    field_type
+                    for item in self.filters.fields
+                    for field_type in VIDEO_FIELD_SOURCES.get(item, ())
+                )
+            )
+        if self.content_sources:
+            groups.append(
+                tuple(
+                    field_type
+                    for item in self.content_sources
+                    for field_type in CONTENT_SOURCE_FIELDS.get(item, ())
+                    if field_type in VIDEO_FIELD_TYPES
+                )
+            )
+        if not groups:
+            return _unique(
+                tuple(field_type for values in VIDEO_FIELD_SOURCES.values() for field_type in values)
+            )
         if len(groups) == 1:
             return _unique(groups[0])
         allowed = set(groups[0]).intersection(*[set(group) for group in groups[1:]])
@@ -347,6 +474,16 @@ class ChannelReport:
 
 
 @dataclass(frozen=True, slots=True)
+class RankingDetail:
+    """一条命中在某个通道上的名次与贡献，供 trace 使用；不冒充事实置信度。"""
+
+    channel: str
+    rank: int
+    weight: float
+    contribution: float
+
+
+@dataclass(frozen=True, slots=True)
 class SearchHit:
     ref: MemoryObjectRef
     score: float = 0.0
@@ -355,6 +492,10 @@ class SearchHit:
     evidence_refs: tuple[str, ...] = ()
     content: Mapping[str, object] = field(default_factory=dict)
     related: tuple[MemoryObjectRef, ...] = ()
+    #: 命中定位：frame/group/segment/whole/unknown。整片向量无 locator 时为 unknown，
+    #: 不人工分配片段。
+    match_location: str = "unknown"
+    ranking_details: tuple[RankingDetail, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,24 +555,55 @@ def _request_list(value: object, name: str) -> tuple[str, ...]:
 # 解析失败就静默回 0——同一页可以反复出现。令牌必须绑定查询指纹与候选池，
 # 过期/坏令牌明确拒绝，不能悄悄回首页。
 
-CONTINUATION_VERSION = "c1"
+CONTINUATION_VERSION = "c2"
 
 
-def encode_continuation(*, offset: int, query_hash: str, candidate_pool: int | None) -> str:
-    payload = {
+def encode_continuation(
+    *,
+    offset: int,
+    query_hash: str,
+    candidate_pool: int | None,
+    scope_id: str = "",
+    granularity: str = "",
+    modalities: Sequence[str] = (),
+    ranking_protocol: str = RANKING_PROTOCOL_VERSION,
+    content_generation: int | None = None,
+    index_generation: int | None = None,
+) -> str:
+    payload: dict[str, object] = {
         "v": CONTINUATION_VERSION,
         "o": max(0, int(offset)),
         "q": query_hash,
         "n": int(candidate_pool) if candidate_pool is not None else None,
+        "s": str(scope_id or ""),
+        "g": str(granularity or ""),
+        "m": [str(item) for item in modalities],
+        "r": str(ranking_protocol or ""),
     }
+    if content_generation is not None:
+        payload["cg"] = int(content_generation)
+    if index_generation is not None:
+        payload["ig"] = int(index_generation)
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
 def decode_continuation(
-    token: str, *, query_hash: str
+    token: str,
+    *,
+    query_hash: str,
+    scope_id: str | None = None,
+    granularity: str | None = None,
+    modalities: Sequence[str] | None = None,
+    ranking_protocol: str | None = None,
+    content_generation: int | None = None,
+    index_generation: int | None = None,
 ) -> tuple[int, int | None]:
-    """→ ``(offset, candidate_pool)``。空令牌是首页；坏/过期令牌抛 ``ValueError``。"""
+    """→ ``(offset, candidate_pool)``。空令牌是首页；坏/过期令牌抛 ``ValueError``。
+
+    令牌绑定规范化查询/scope/粒度/模态/排序协议与内容、索引代际；代际变化或跨 scope
+    重放时返回 ``continuation_stale``，不静默回首页，也不重复/跳过对象。
+    """
     text = str(token or "").strip()
     if not text:
         return 0, None
@@ -444,6 +616,20 @@ def decode_continuation(
         raise ValueError("stale_continuation:令牌版本不匹配")
     if str(payload.get("q") or "") != query_hash:
         raise ValueError("stale_continuation:令牌属于另一组查询条件")
+    if scope_id is not None and str(payload.get("s") or "") != str(scope_id or ""):
+        raise ValueError("stale_continuation:令牌属于另一个 scope")
+    if granularity is not None and str(payload.get("g") or "") != str(granularity or ""):
+        raise ValueError("stale_continuation:令牌属于另一个粒度")
+    if modalities is not None:
+        wanted = [str(item) for item in modalities]
+        if list(payload.get("m") or []) != wanted:
+            raise ValueError("stale_continuation:令牌属于另一组模态")
+    if ranking_protocol is not None and str(payload.get("r") or "") != str(ranking_protocol or ""):
+        raise ValueError("stale_continuation:排序协议已变化")
+    if content_generation is not None and payload.get("cg") != int(content_generation):
+        raise ValueError("continuation_stale:内容代际已变化")
+    if index_generation is not None and payload.get("ig") != int(index_generation):
+        raise ValueError("continuation_stale:索引代际已变化")
     offset = payload.get("o")
     pool = payload.get("n")
     if type(offset) is not int or offset < 0:

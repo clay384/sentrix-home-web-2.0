@@ -37,7 +37,7 @@ def _document(event_id: str) -> EventDocument:
 
 
 class _Documents:
-    def search_terms(self, query, *, scope_id, limit):
+    def search_terms(self, query, *, scope_id, limit, eligible_event_ids=None):
         return (
             EventSearchHit(
                 event_id="e1",
@@ -62,6 +62,12 @@ class _Documents:
 
     def active_for_event(self, event_id):
         return _document(event_id)
+
+    def count_active(self, scope_id):
+        return 2
+
+    def canonical_event_id(self, event_id):
+        return event_id, ""
 
     def redirect_target(self, event_id):
         return None
@@ -109,4 +115,6 @@ def test_three_channel_rrf_uses_ranks_not_raw_scores() -> None:
     assert 0 < by_id["e1"].score < 1
     assert 0 < by_id["e2"].score < 1
     assert results[0].event_id == "e1"
-    assert searcher.last_vector_status == "ok"
+    # 通道名次是权威：e1 在向量通道是第 2（e2 的相似度更高）。
+    assert by_id["e1"].rank_by_channel["event_vector"] == 2
+    assert by_id["e2"].rank_by_channel["event_vector"] == 1

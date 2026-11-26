@@ -25,6 +25,7 @@ from sentrix.application.retrieval.retrieve_metadata import RetrieveMetadata
 from sentrix.application.retrieval.retrieve_text_ann import RetrieveTextAnn
 from sentrix.application.retrieval.retrieve_visual import RetrieveVisual
 from sentrix.application.retrieval.search_memories import SearchMemories
+from sentrix.application.retrieval.search_video_memories import SearchVideoMemories
 from sentrix.domain.assistant.ports import ReasoningChatModel
 from sentrix.domain.assistant.profile import CLOUD_PROFILE, DEFAULT_PROFILE, REASONING_PROFILE, TurnProfile
 
@@ -155,6 +156,16 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
         )
     retrieval = build_retrieve_evidence(container)
     views = container.read_memory_views
+    video_search = SearchVideoMemories(
+        source_search=container.memory_source_search,
+        views=views,
+        assets=container.asset_repository,
+        retrieval=RetrieveVisual(
+            embedder=container.visual_embedder,
+            vectors=container.vector_repository,
+            index=container.vector_index,
+        ),
+    )
     search_memories = SearchMemories(
         retrieval=retrieval,
         lexical=container.lexical_search,
@@ -178,8 +189,10 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
             aliases=container.place_aliases,
             people=container.person_directory,
             faces=container.face_repository,
+            video=container.video_repository,
         ),
         assets=container.asset_repository,
+        video=video_search,
     )
     reads = MemoryReadTools(
         search=search_memories,
