@@ -375,7 +375,10 @@ def register(config: dict[str, Any], out: Path) -> dict[str, Any]:
         item_problems: list[str] = []
         if str(row.get("file_name")) != entry["file_name"]:
             item_problems.append("file_name_mismatch")
-        if Path(str(row.get("path") or "")).name != entry["file_name"]:
+        path_name = Path(str(row.get("path") or "")).name
+        # 导入会把文件落到 media/asset_<id>_<原文件名>；文件名本身已匹配，
+        # 这里只要求路径以原文件名结尾，不把导入前缀当成错误。
+        if path_name != entry["file_name"] and not path_name.endswith("_" + entry["file_name"]):
             item_problems.append("path_basename_mismatch")
         if str(row.get("scope_id")) != scope:
             item_problems.append("scope_mismatch")
