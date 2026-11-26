@@ -165,7 +165,10 @@ class IndexObservationText:
         *,
         person_text: str = "",
         force: bool = False,
+        text_unchanged_ok: bool = False,
     ) -> TextIndexOutcome:
+        """``text_unchanged_ok`` 用于修正同步：revision 可能因姓名/归属变化而递增，
+        但嵌入文本逐字未变；此时不能 force 重算整段嵌入。"""
         text = compose_text(observation, person_text)
         if not text:
             # 1.0 拼完可能得到空串（一条什么都没观察到的观察）。空串不该去打一次
@@ -175,7 +178,9 @@ class IndexObservationText:
         # 共同词法投影只读当前字段，零模型调用；失败不影响文本向量主链路。
         self._project_source(observation.id)
 
-        if not force and self._already_indexed(observation, _text_hash(text)):
+        if not force and self._already_indexed(
+            observation, _text_hash(text), ignore_revision=text_unchanged_ok
+        ):
             return TextIndexOutcome(indexed=True, reason="already_indexed")
 
         vector = self._embedder.embed_query(text)
@@ -207,7 +212,9 @@ class IndexObservationText:
         except Exception as error:  # noqa: BLE001 - 投影失败不影响文本向量
             log.warning("观察来源投影失败（observation=%s）: %s", observation_id, error)
 
-    def _already_indexed(self, observation: Observation, text_hash: str) -> bool:
+    def _already_indexed(
+        self, observation: Observation, text_hash: str, *, ignore_revision: bool = False
+    ) -> bool:
         """幂等必须按**内容依赖**判：source_id 存在不等于向量来自当前文本。
 
         旧行没有 ``text_hash`` 时返回 False（unverified），宁可重算一次，也不能把
@@ -221,9 +228,10 @@ class IndexObservationText:
         )
         if record is None:
             return False
-        return (
-            str(record.metadata.get("text_hash") or "") == text_hash
-            and str(record.metadata.get("revision") or "") == str(observation.revision)
+        if str(record.metadata.get("text_hash") or "") != text_hash:
+            return False
+        return ignore_revision or str(record.metadata.get("revision") or "") == str(
+            observation.revision
         )
 
     def _records(

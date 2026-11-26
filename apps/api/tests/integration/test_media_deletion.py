@@ -252,3 +252,61 @@ def test_confirmed_identity_survives_without_deleted_face_embedding(migrations_r
         assert tuple(row) == (0, "[]")
         assert not conn.execute("SELECT 1 FROM face_instances").fetchone()
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_delete_video_purges_source_projection_and_advances_scope_generation(
+    migrations_ready_db,
+) -> None:
+    """删除源视频必须同事务清掉 v3 原生记录与共同词法投影，并推进内容代际。"""
+    from sentrix.infrastructure.persistence.repositories.memory_source_search import (
+        SqliteMemorySourceSearchRepository,
+    )
+    from sentrix.infrastructure.persistence.repositories.scope_versions import (
+        SqliteScopeVersions,
+    )
+    from sentrix.infrastructure.persistence.repositories.video import SqliteVideoRepository
+
+    db = migrations_ready_db
+    videos = SqliteVideoRepository(db)
+    with db.connect() as conn, conn:
+        conn.execute("INSERT INTO memory_spaces(id,name,created_at,updated_at) VALUES('s','s','now','now')")
+        conn.execute(
+            "INSERT INTO assets(id,scope_id,file_name,media_type,path,created_at,updated_at) "
+            "VALUES('video','s','a.mp4','video','/tmp/a.mp4','now','now')"
+        )
+        conn.execute(
+            "INSERT INTO assets(id,scope_id,file_name,media_type,path,parent_asset_id,"
+            "derived_kind,created_at,updated_at) "
+            "VALUES('frame','s','f.jpg','image','/tmp/f.jpg','video','video_keyframe','now','now')"
+        )
+    group_id = "video:group:1"
+    videos.save_video_memory_record("video", group_id, {"group_id": group_id, "status": "complete"})
+    videos.save_video_memory_record(
+        "video", "video", {"id": "video", "type": "video", "groups": [{"group_id": group_id}]}
+    )
+    store = SqliteMemorySourceSearchRepository(db)
+    store.upsert_many(
+        [
+            {
+                "scope_id": "s",
+                "object_kind": "event",
+                "source_kind": "video_group",
+                "object_id": group_id,
+                "root_asset_id": "video",
+                "source_ref": group_id,
+                "field_type": "group_caption",
+                "search_text": "海边",
+                "source_fingerprint": "fp",
+                "locator": {"video_id": "video", "group_id": group_id},
+            }
+        ]
+    )
+    versions = SqliteScopeVersions(db)
+    before = versions.get("s").content_generation
+
+    repository = SqliteMediaDeletionRepository(db)
+    assert repository.delete_asset("video") is True
+
+    assert store.count("s") == 0
+    assert videos.read_video_memory_record("video", group_id) is None
+    assert versions.get("s").content_generation > before

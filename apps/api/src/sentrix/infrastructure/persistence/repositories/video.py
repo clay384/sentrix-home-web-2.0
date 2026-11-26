@@ -22,6 +22,9 @@ from typing import Any
 from sentrix.domain.media.models import Asset, DerivedAsset, VideoMetadata
 from sentrix.domain.media.ports import VideoProbe
 from sentrix.infrastructure.persistence.database import Database
+from sentrix.infrastructure.persistence.repositories.memory_source_search import (
+    purge_projection_rows,
+)
 from sentrix.infrastructure.persistence.repositories.scope_versions import touch_content
 
 # 写进 ``assets.metadata_json`` 的键。前三个是 1.0 的键名（``processor.py:118-121``），
@@ -133,8 +136,9 @@ class SqliteVideoRepository:
                 "ON CONFLICT(video_id, record_id) DO UPDATE SET payload=excluded.payload",
                 (video_id, record_id, json.dumps(dict(payload), ensure_ascii=False, allow_nan=False)),
             )
-            # 原生内容变了就必须在**同一权威事务**里推进 content epoch；
-            # 索引代际由投影成功后的独立步骤推进，失败不回写。
+            # 原生内容变了：读取侧按当前 native 重算 read_fingerprint，旧引用自然失效；
+            # 投影行由索引成功步骤按当前值更新，失败时索引代际不前进。
+            # content epoch 必须在**同一权威事务**里推进，索引代际则等投影成功。
             row = connection.execute(
                 "SELECT scope_id FROM assets WHERE id = ?", (video_id,)
             ).fetchone()
@@ -477,6 +481,29 @@ class SqliteVideoRepository:
                     (parent_asset_id,),
                 ).fetchall()
             ]
+            scope_row = connection.execute(
+                "SELECT scope_id FROM assets WHERE id = ?", (parent_asset_id,)
+            ).fetchone()
+            all_observation_ids = [
+                row["id"]
+                for row in connection.execute(
+                    "SELECT id FROM observations WHERE asset_id IN ("
+                    "SELECT id FROM assets WHERE parent_asset_id = ? AND derived_kind IS NOT NULL)",
+                    (parent_asset_id,),
+                ).fetchall()
+            ]
+            related_event_ids: set[str] = set()
+            if all_observation_ids:
+                related_event_ids.update(
+                    str(row["event_id"])
+                    for row in connection.execute(
+                        "SELECT DISTINCT event_id FROM event_observations WHERE observation_id IN ("
+                        + _placeholders(all_observation_ids)
+                        + ")",
+                        tuple(all_observation_ids),
+                    ).fetchall()
+                )
+            related_event_ids.update(scene_event_ids)
             for asset_id in derived_ids:
                 observation_ids = [
                     row["id"]
@@ -508,6 +535,8 @@ class SqliteVideoRepository:
                         "person_moments",
                         "face_prototypes",
                         "entity_mentions",
+                        "person_occurrence_search_terms",
+                        "person_occurrence_search_fts",
                     ):
                         connection.execute(
                             f"DELETE FROM {table} WHERE face_instance_id IN ({face_slots})", faces
@@ -555,6 +584,11 @@ class SqliteVideoRepository:
                     f" AND source_id IN ({obs_slots})",
                     observations,
                 )
+                connection.execute(
+                    "DELETE FROM memory_vectors WHERE source_type = 'observation'"
+                    f" AND source_id IN ({obs_slots})",
+                    observations,
+                )
                 connection.execute("DELETE FROM asset_places WHERE asset_id = ?", (asset_id,))
                 connection.execute("DELETE FROM observations WHERE asset_id = ?", (asset_id,))
             if scene_event_ids:
@@ -571,7 +605,54 @@ class SqliteVideoRepository:
                     f"DELETE FROM text_vectors WHERE source_type = 'event' AND source_id IN ({event_slots})",
                     events,
                 )
+                for source_type in ("event", "event_document"):
+                    connection.execute(
+                        f"DELETE FROM memory_vectors WHERE source_type = ?"
+                        f" AND source_id IN ({event_slots})",
+                        (source_type, *events),
+                    )
+                connection.execute(f"DELETE FROM event_search_terms WHERE event_id IN ({event_slots})", events)
+                connection.execute(f"DELETE FROM event_search_fts WHERE event_id IN ({event_slots})", events)
+                connection.execute(f"DELETE FROM event_documents WHERE event_id IN ({event_slots})", events)
                 connection.execute(f"DELETE FROM events WHERE id IN ({event_slots})", events)
+            surviving_event_ids = tuple(related_event_ids - set(scene_event_ids))
+            if surviving_event_ids:
+                s = _placeholders(surviving_event_ids)
+                connection.execute(
+                    f"UPDATE event_documents SET status='superseded', updated_at=? "
+                    f"WHERE event_id IN ({s}) AND status='active'",
+                    (datetime.now(UTC).isoformat(), *surviving_event_ids),
+                )
+                connection.execute(
+                    f"DELETE FROM event_search_terms WHERE event_id IN ({s})", surviving_event_ids
+                )
+                connection.execute(
+                    f"DELETE FROM event_search_fts WHERE event_id IN ({s})", surviving_event_ids
+                )
+                connection.execute(
+                    f"DELETE FROM memory_vectors WHERE source_type='event_document'"
+                    f" AND source_id IN ({s})",
+                    surviving_event_ids,
+                )
+            if derived_ids:
+                derived = tuple(derived_ids)
+                d = _placeholders(derived)
+                connection.execute(
+                    f"DELETE FROM memory_vectors WHERE source_type = 'asset' AND source_id IN ({d})", derived
+                )
+                connection.execute(
+                    f"DELETE FROM text_vectors WHERE source_type = 'asset' AND source_id IN ({d})", derived
+                )
+            # 新投影没有外键：不在这里清掉，旧组/旧场景摘要会被 FTS 全表扫回搜索。
+            purge_projection_rows(
+                connection,
+                root_asset_ids=(parent_asset_id,),
+                object_ids=(
+                    tuple(derived_ids) + tuple(scene_event_ids) + surviving_event_ids
+                ),
+            )
+            if scope_row is not None:
+                touch_content(connection, str(scope_row["scope_id"]))
             connection.execute(
                 "DELETE FROM assets WHERE parent_asset_id = ? AND derived_kind IS NOT NULL",
                 (parent_asset_id,),

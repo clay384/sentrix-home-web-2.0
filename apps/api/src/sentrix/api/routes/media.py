@@ -42,9 +42,11 @@ from sentrix.application.media.build_video_memory import PROCESSING_VERSION
 from sentrix.application.media.delete_asset import DeleteAsset
 from sentrix.application.media.documents import parse_document_package
 from sentrix.application.media.import_assets import ImportRequest, StagedImport
+from sentrix.application.media.model_call_ledger import ModelCallLedger
 from sentrix.bootstrap.container import Container
 from sentrix.bootstrap.import_wiring import (
     build_import_assets,
+    build_video_call_ledger,
     build_video_scenes,
     refresh_memory_graph,
 )
@@ -482,6 +484,37 @@ def resume_video_job(container: Container, job_id: str) -> dict[str, object]:
     return refreshed or job
 
 
+def reprocess_video_job(container: Container, job_id: str, *, force: bool = False) -> dict[str, object]:
+    """显式重处理：``force`` 时先清派生数据与旧投影，再按真实阶段重新入队。
+
+    默认路径仍复用成功阶段（相同输入不重复成功组模型）；只有配置/模型身份变化或用户
+    明确要求重建时才清场。清理本身不调用任何模型。
+    """
+    job = container.video_repository.get_job(job_id)
+    if job is None:
+        raise KeyError(job_id)
+    asset_id = str(job["asset_id"])
+    if force:
+        container.video_repository.cleanup_derivatives(asset_id)
+        # 清场后立即重建投影（零模型）；失败时投影为空而非旧值，读取会拒绝旧组。
+        refresh_video_indexes(container, asset_id)
+        for stage in container.video_repository.list_stages(job_id):
+            container.video_repository.update_stage(
+                job_id,
+                str(stage["stage"]),
+                status="RETRY_WAIT",
+                progress=0.0,
+                error_code=None,
+                error_message=None,
+                output_artifact="",
+            )
+        # COMPLETED 的作业默认 resume 会直接返回；显式重处理必须先退回可领取状态。
+        container.video_repository.update_job(
+            job_id, status="RETRY_WAIT", worker_id=None, error_code=None, error_message=None
+        )
+    return resume_video_job(container, job_id)
+
+
 def recover_video_jobs(container: Container) -> None:
     """Reclaim expired leases and jobs owned by a process that no longer exists."""
     stale_before = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
@@ -546,6 +579,90 @@ def _video_config_hash(container: Container) -> str:
         "legacy_clip_url": settings.legacy_clip_url,
     }
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def refresh_video_indexes(container: Container, asset_id: str) -> object | None:
+    """零模型重建一部视频的共同词法投影；失败只降级，不回滚权威原生记录。"""
+    asset = container.asset_repository.get(asset_id)
+    if asset is None:
+        return None
+    ledger = build_video_call_ledger(container)
+    try:
+        outcome = container.index_memory_sources.refresh_video(asset_id)
+    except Exception as error:  # noqa: BLE001 - 索引是可重建投影，失败可重试
+        log.warning("视频来源投影重建失败 video_id=%s: %s", asset_id, error)
+        ledger.record(
+            kind="video_index_rebuild",
+            stage="KEYFRAME_MEMORY",
+            status="error",
+            scope_id=asset.scope_id,
+            asset_id=asset_id,
+            video_id=asset_id,
+            metadata={"error": f"{type(error).__name__}: {error}"},
+        )
+        return None
+    changed = int(getattr(outcome, "changed", 0) or 0)
+    if changed:
+        # 视频索引和共同词法投影是两套成功令牌；只有真正写入后才递增。
+        container.scope_versions.bump_index(asset.scope_id, "video_memory")
+    ledger.record(
+        kind="video_index_rebuild",
+        stage="KEYFRAME_MEMORY",
+        scope_id=asset.scope_id,
+        asset_id=asset_id,
+        video_id=asset_id,
+        counts={
+            "inserted": int(getattr(outcome, "inserted", 0) or 0),
+            "updated": int(getattr(outcome, "updated", 0) or 0),
+            "unchanged": int(getattr(outcome, "unchanged", 0) or 0),
+            "deleted": int(getattr(outcome, "deleted", 0) or 0),
+            "projection_rows": container.memory_source_search.count_for_root(asset_id),
+        },
+        metadata={"index_generation": int(getattr(outcome, "index_generation", 0) or 0)},
+    )
+    return outcome
+
+
+def record_video_inventory(
+    container: Container, asset_id: str, job_id: str, ledger: ModelCallLedger | None = None
+) -> None:
+    """记录视频/组/帧/片段数量、索引大小与临时文件生命周期（零模型调用）。"""
+    record_ledger = ledger or build_video_call_ledger(container)
+    asset = container.asset_repository.get(asset_id)
+    if asset is None:
+        return
+    root = container.video_repository.read_video_memory_record(asset_id, asset_id) or {}
+    groups = root.get("groups") if isinstance(root.get("groups"), list) else []
+    segments = root.get("segments") if isinstance(root.get("segments"), list) else []
+    temporary = container.settings.data_dir / "video-jobs" / job_id
+    temporary_files = (
+        sorted(path.name for path in temporary.iterdir() if path.is_file())
+        if temporary.is_dir()
+        else []
+    )
+    record_ledger.record(
+        kind="video_inventory",
+        stage="COMPLETED",
+        scope_id=asset.scope_id,
+        asset_id=asset_id,
+        video_id=asset_id,
+        counts={
+            "videos": 1,
+            "groups": len(groups),
+            "frames": len(container.video_repository.list_derived(asset_id)),
+            "segments": len(segments),
+            "projection_rows": container.memory_source_search.count_for_root(asset_id),
+            "native_record_bytes": len(json.dumps(root, ensure_ascii=False, default=str)) if root else 0,
+        },
+        metadata={
+            "job_id": job_id,
+            "status": str(root.get("status") or ""),
+            "audio_status": str(root.get("audio_status") or ""),
+            "temp_dir": str(temporary),
+            "temp_files": temporary_files,
+            "temp_lifecycle": "retained_for_resume_until_job_history_removed",
+        },
+    )
 
 
 def _run_video_job(container: Container, job_id: str) -> None:
@@ -658,12 +775,28 @@ def _run_video_job(container: Container, job_id: str) -> None:
                     attempt=int(str(speech_stage.get("attempt", 0))) + 1,
                 )
                 speech_path.parent.mkdir(parents=True, exist_ok=True)
+                ledger = build_video_call_ledger(container)
+                asr_signature = hashlib.sha256(
+                    f"{asset.id}\x1f{asset.content_sha256}\x1f{asset.path}".encode()
+                ).hexdigest()[:32]
                 try:
-                    segments = tuple(
-                        container.audio_transcriber.transcribe_video(Path(asset.path))
-                        if container.audio_transcriber is not None and not no_audio
-                        else ()
-                    )
+                    with ledger.measured(
+                        kind="video_asr",
+                        stage="SPEECH_TRANSCRIPTION",
+                        model=str(container.settings.qwen_asr_model),
+                        scope_id=asset.scope_id,
+                        asset_id=asset_id,
+                        video_id=asset_id,
+                        input_signature=asr_signature,
+                    ) as asr_call:
+                        segments = tuple(
+                            container.audio_transcriber.transcribe_video(Path(asset.path))
+                            if container.audio_transcriber is not None and not no_audio
+                            else ()
+                        )
+                        if container.audio_transcriber is None or no_audio:
+                            asr_call["status"] = "skipped"
+                        asr_call["counts"] = {"segments": len(segments)}
                     payload = [
                         {
                             "start_sec": item.start_sec,
@@ -904,6 +1037,11 @@ def _run_video_job(container: Container, job_id: str) -> None:
                 mark("EVENT_BUILD", artifact=f"sqlite:events(source_asset_id={asset_id})")
                 mark("KEYFRAME_MEMORY", artifact=f"sqlite:observations(video_keyframes={asset_id})")
 
+            # 原生记录已经写完：共同词法投影必须与当前 root 对齐，旧组不能继续被扫回。
+            if refresh_video_indexes(container, asset_id) is None:
+                degraded = True
+            record_video_inventory(container, asset_id, job_id)
+
             graph_stage = container.video_repository.stage(job_id, "MEMORY_GRAPH") or {}
             if graph_stage.get("status") != "SUCCEEDED":
                 container.video_repository.update_job(job_id, current_stage="MEMORY_GRAPH")
@@ -961,6 +1099,16 @@ def _run_video_job(container: Container, job_id: str) -> None:
         }
         error_code = error_codes.get(current_stage, "VIDEO-PROCESS-001")
         log.exception("video job failed job_id=%s stage=%s error_code=%s", job_id, current_stage, error_code)
+        if job:
+            build_video_call_ledger(container).record(
+                kind="video_job",
+                stage=current_stage,
+                status="error",
+                scope_id="",
+                asset_id=str(job["asset_id"]),
+                video_id=str(job["asset_id"]),
+                metadata={"job_id": job_id, "error_code": error_code, "retryable": True},
+            )
         if job:
             container.asset_repository.update_status(str(job["asset_id"]), AssetStatus.FAILED)
         stage = container.video_repository.stage(job_id, current_stage)

@@ -34,6 +34,9 @@ from sentrix.domain.retrieval.ports import (
     VectorRepository,
     VisualEmbedder,
 )
+from sentrix.infrastructure.persistence.repositories.scope_versions import (
+    memoized_embed_query,
+)
 
 log = logging.getLogger("sentrix.retrieval.visual")
 
@@ -87,7 +90,7 @@ class RetrieveVisual:
         if not text:
             return VisualSearchResult(hits=(), backend="none")
 
-        query = self._embedder.embed_query(text)
+        query = memoized_embed_query(self._embedder, text)
         if not query:
             return VisualSearchResult(
                 hits=(),

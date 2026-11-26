@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import time
@@ -32,15 +33,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sentrix.application.media.build_video_memory import build_video_memory
 from sentrix.application.media.cross_modal_attention import (
     attended_speech_indices,
     bidirectional_cross_modal_attention,
 )
+from sentrix.application.media.model_call_ledger import ModelCallLedger
 from sentrix.application.media.stage_spans import StageSpans
 from sentrix.application.media.stage_timing import stage_span
 from sentrix.domain.media.capture_time import offset_capture
+from sentrix.domain.media.memory_refs import fingerprint
 from sentrix.domain.media.models import Asset, AssetStatus, MediaType
 from sentrix.domain.media.ports import (
     AssetRepository,
@@ -117,7 +121,7 @@ class ExtractVideoScenes:
         process_image: Callable[[Asset, str], object],
         observations: ObservationRepository | None = None,
         group_observer: VideoGroupObserver | None = None,
-        index_video_memory: Callable[[Asset, dict[str, object]], None] | None = None,
+        index_video_memory: Callable[[Asset, dict[str, object]], int] | None = None,
         process_group_frame: Callable[[Asset, str, ObservationSemantics | None], object] | None = None,
         scene_planner: VideoScenePlanner | None = None,
         transcriber: AudioTranscriber | None = None,
@@ -126,6 +130,7 @@ class ExtractVideoScenes:
         checkpoint: Callable[[str, int, int, int], None] | None = None,
         resume_event_completed: int = 0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        ledger: ModelCallLedger | None = None,
     ) -> None:
         self._assets = assets
         self._events = events
@@ -144,6 +149,7 @@ class ExtractVideoScenes:
         self._checkpoint = checkpoint
         self._resume_event_completed = max(0, resume_event_completed)
         self._clock = clock
+        self._ledger = ledger
 
     @import_task
     def execute(
@@ -295,6 +301,9 @@ class ExtractVideoScenes:
         memory_partial = False
         semantics_by_frame: dict[str, ObservationSemantics] = {}
         if self._group_observer is not None:
+            observer = self._group_observer
+            if self._ledger is not None:
+                observer = _RecordingGroupObserver(observer, self._ledger, asset)
             memory = build_video_memory(
                 asset,
                 [
@@ -308,7 +317,7 @@ class ExtractVideoScenes:
                 segments,
                 metadata,
                 audio_status,
-                self._group_observer,
+                observer,
                 self._video_repository,
             )
             memory_partial = memory["status"] == "partial" or audio_status == "failed"
@@ -338,36 +347,62 @@ class ExtractVideoScenes:
         attended_by_scene: dict[int, tuple[str, tuple[dict[str, object], ...]]] = {}
         embedder = self._cross_modal_embedder
         if embedder is not None and segments and frame_records:
-            try:
-                visual_features = [
-                    list(embedder.embed_image(Path(item.path))) for _, item, _ in frame_records
-                ]
-                audio_features = [list(embedder.embed_query(item.text)) for item in segments]
-                if all(visual_features) and all(audio_features):
-                    result = bidirectional_cross_modal_attention(
-                        visual_features,
-                        audio_features,
-                        [window.keyframe_timestamp_sec for window, _, _ in frame_records],
-                        [(item.start_sec + item.end_sec) / 2 for item in segments],
-                    )
-                    for (window, _, _), selected in zip(
-                        frame_records, attended_speech_indices(result), strict=True
-                    ):
-                        attended = tuple(
-                            {
-                                "start_sec": segments[index].start_sec,
-                                "end_sec": segments[index].end_sec,
-                                "text": segments[index].text,
-                                "speaker": segments[index].speaker,
-                                "attention_weight": round(weight, 6),
-                            }
-                            for index, weight in selected
+            measure = (
+                self._ledger.measured(
+                    kind="video_cross_modal_embedding",
+                    stage="EVENT_BUILD",
+                    model=str(getattr(embedder, "model_id", "")),
+                    scope_id=asset.scope_id,
+                    asset_id=asset.id,
+                    video_id=asset.id,
+                    input_signature=fingerprint(
+                        {
+                            "frames": [
+                                [item.id, item.content_sha256] for _, item, _ in frame_records
+                            ],
+                            "segments": [item.text for item in segments],
+                        }
+                    ),
+                )
+                if self._ledger is not None
+                else contextlib.nullcontext({})
+            )
+            with measure as call:
+                try:
+                    visual_features = [
+                        list(embedder.embed_image(Path(item.path))) for _, item, _ in frame_records
+                    ]
+                    audio_features = [list(embedder.embed_query(item.text)) for item in segments]
+                    call["counts"] = {
+                        "image_embeddings": len(visual_features),
+                        "text_embeddings": len(audio_features),
+                    }
+                    if all(visual_features) and all(audio_features):
+                        result = bidirectional_cross_modal_attention(
+                            visual_features,
+                            audio_features,
+                            [window.keyframe_timestamp_sec for window, _, _ in frame_records],
+                            [(item.start_sec + item.end_sec) / 2 for item in segments],
                         )
-                        transcript = _format_scene_transcript(attended)
-                        if transcript:
-                            attended_by_scene[window.index] = (transcript, attended)
-            except Exception as error:  # noqa: BLE001 — optional fusion must not block import
-                log.warning("跨模态注意力计算失败 asset=%s: %s", asset.id, error)
+                        for (window, _, _), selected in zip(
+                            frame_records, attended_speech_indices(result), strict=True
+                        ):
+                            attended = tuple(
+                                {
+                                    "start_sec": segments[index].start_sec,
+                                    "end_sec": segments[index].end_sec,
+                                    "text": segments[index].text,
+                                    "speaker": segments[index].speaker,
+                                    "attention_weight": round(weight, 6),
+                                }
+                                for index, weight in selected
+                            )
+                            transcript = _format_scene_transcript(attended)
+                            if transcript:
+                                attended_by_scene[window.index] = (transcript, attended)
+                except Exception as error:  # noqa: BLE001 — optional fusion must not block import
+                    call["status"] = "error"
+                    log.warning("跨模态注意力计算失败 asset=%s: %s", asset.id, error)
 
         memory_completed = 0
         existing_events = {
@@ -512,6 +547,59 @@ class ExtractVideoScenes:
             created_at=now,
             updated_at=now,
         )
+
+
+class _RecordingGroupObserver:
+    """把组 VLM 的 token/耗时写进账本，再从返回体里剥掉 —— 原生记录不存账本副本。"""
+
+    def __init__(self, inner: VideoGroupObserver, ledger: ModelCallLedger, video: Asset) -> None:
+        self._inner = inner
+        self._ledger = ledger
+        self._video = video
+
+    def observe_group(self, frames: Sequence[tuple[Path, float]]) -> dict[str, Any] | None:
+        signature = fingerprint(
+            {
+                "video_id": self._video.id,
+                "frames": [[str(path.name), seconds] for path, seconds in frames],
+            }
+        )
+        with self._ledger.measured(
+            kind="video_group_vlm",
+            stage="FRAME_SAMPLE_VSD",
+            scope_id=self._video.scope_id,
+            asset_id=self._video.id,
+            video_id=self._video.id,
+            input_signature=signature,
+        ) as call:
+            details = self._inner.observe_group(frames)
+            if details is None:
+                call["status"] = "error"
+                return None
+            calls = details.pop("model_calls", ())
+            call["model"] = str(details.get("model_used") or "")
+            call["counts"] = {"frames": len(frames), "model_calls": len(calls)}
+            for index, fact in enumerate(calls):
+                if not isinstance(fact, dict):
+                    continue
+                tokens = fact.get("diagnostics") or {}
+                self._ledger.record(
+                    kind="video_group_vlm_call",
+                    stage="FRAME_SAMPLE_VSD",
+                    status=str(fact.get("status") or "error"),
+                    duration_ms=float(fact.get("duration_ms") or 0.0),
+                    model=str(fact.get("model") or details.get("model_used") or ""),
+                    scope_id=self._video.scope_id,
+                    asset_id=self._video.id,
+                    video_id=self._video.id,
+                    input_signature=f"{signature}:{index}",
+                    prompt_tokens=int(fact.get("prompt_tokens") or tokens.get("prompt_tokens") or 0),
+                    completion_tokens=int(
+                        fact.get("completion_tokens") or tokens.get("completion_tokens") or 0
+                    ),
+                    metadata={"call_id": fact.get("call_id", "")},
+                )
+            return details
 
 
 def _offset(captured_at: datetime | None, seconds: float) -> datetime | None:

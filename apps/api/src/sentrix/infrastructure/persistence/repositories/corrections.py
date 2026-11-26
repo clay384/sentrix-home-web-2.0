@@ -14,6 +14,7 @@ from sentrix.domain.errors import DomainError
 from sentrix.domain.identity.models import ALIAS_PROPERTY_KEY, EntityPropertyRecord, EntityRecord
 from sentrix.infrastructure.persistence.database import Database
 from sentrix.infrastructure.persistence.repositories.entities import SqliteEntityRepository
+from sentrix.infrastructure.persistence.repositories.scope_versions import touch_content
 
 # 写入还没提交的同步任务：它比任何 ISO 时间都大，所以永远不会被当成「到期」。
 WRITING = "~writing"
@@ -339,7 +340,14 @@ class SqliteMemoryCorrections:
                 )
             ]
 
-    def refresh_people(self, scope_id: str) -> None:
+    def refresh_people(self, scope_id: str) -> Sequence[str]:
+        """重读确认身份快照，返回需要重投影的观察 id（有确认身份绑定者）。
+
+        只返回受影响集合，不扫全 scope 写投影；原名/别名不是文本向量输入，
+        因此这里不触发任何嵌入或视觉/ASR 调用。
+        """
+        affected: list[str] = []
+        changed = False
         with self._database.connect() as conn, conn:
             for row in conn.execute(
                 "SELECT id,people_json FROM observations WHERE scope_id=?", (scope_id,)
@@ -357,12 +365,21 @@ class SqliteMemoryCorrections:
                     {"entity_id": r["id"], "name": r["canonical_name"], "status": "confirmed"}
                     for r in confirmed
                 )
-                if kept != people:
+                people_changed = kept != people
+                if people_changed:
                     conn.execute(
                         "UPDATE observations SET people_json=?,revision=revision+1,updated_at=? WHERE id=?",
                         (json.dumps(kept, ensure_ascii=False), datetime.now(UTC).isoformat(), row["id"]),
                     )
+                    changed = True
+                if confirmed or people_changed:
+                    # 身份绑定过的观察都要重投影；重试时 people_json 已一致，但投影
+                    # 指纹会命中 unchanged，所以返回集合而不是只返回本次变化项。
+                    affected.append(str(row["id"]))
             self._refresh_relationship_claims(conn, scope_id)
+            if changed:
+                touch_content(conn, scope_id)
+        return tuple(affected)
 
     @staticmethod
     def _refresh_relationship_claims(conn: sqlite3.Connection, scope_id: str) -> None:

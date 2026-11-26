@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
 from sentrix.application.retrieval.index_observation_text import IndexObservationText
@@ -63,13 +63,24 @@ class ReindexCorrectedMemories:
             if self.faces is not None:
                 self.faces.refresh_occurrences_for_observation(observation.id)
             event_ids = events.get(observation.id, ())
-            outcome = index.index(observation, event_ids[0] if event_ids else None, force=True)
+            # 只有嵌入文本真的变了才重算；revision 因姓名/归属变化而递增时，
+            # 逐字未变的文本不能 force 全量嵌入（那是重复模型调用）。
+            outcome = index.index(
+                observation,
+                event_ids[0] if event_ids else None,
+                force=False,
+                text_unchanged_ok=True,
+            )
             if not outcome.indexed and outcome.reason != "empty_text":
                 raise RuntimeError(outcome.reason)
         affected_event_ids = set(self.corrections.affected_events(scope))
         affected_event_ids.update(eid for ids in events.values() for eid in ids)
         for event_id in sorted(affected_event_ids):
-            if self.events.get(event_id) is None:
+            event = self.events.get(event_id)
+            if event is None:
+                continue
+            if event.source_type == "video_scene":
+                # 视频场景正文来自原生记录；修正同步不能自动重总结或重跑 ASR。
                 continue
             # 事件正文/时间线/新索引统一从 active 文档重建；旧的 event 文本向量不再续写。
             if self.event_publisher is not None:
@@ -82,10 +93,17 @@ class SyncCorrections:
         repository: MemoryCorrectionRepository,
         reindex: Callable[[str], None],
         graph: Callable[[str], None],
+        *,
+        refresh_people: Callable[[str], Sequence[str]] | None = None,
+        source_projection: Callable[[str], object] | None = None,
     ) -> None:
         self._repository = repository
         self._reindex = reindex
         self._graph = graph
+        # 命名/合并/拆分只走 authority policy 重读身份快照；零模型调用，也不重跑
+        # 视觉/ASR。命中的观察再刷新共同词法投影，旧 caption 不能继续释放旧姓名。
+        self._refresh_people = refresh_people
+        self._source_projection = source_projection
 
     def execute(self, scope_id: str) -> str:
         """用户显式要求的同步（「重试同步」「修正并同步关联记忆」）：当场跑完并回报结果。"""
@@ -131,6 +149,13 @@ class SyncCorrections:
             try:
                 # Name snapshots and person_bridge already commit with rename.
                 # Neither canonical names nor aliases are inputs to text vectors.
+                affected = (
+                    tuple(self._refresh_people(scope_id)) if self._refresh_people is not None else ()
+                )
+                # 先刷新读取面：即使记忆图失败，旧姓名也不能继续从搜索/读取释放。
+                if self._source_projection is not None:
+                    for observation_id in affected:
+                        self._source_projection(observation_id)
                 self._graph(scope_id)
             except Exception as exc:  # noqa: BLE001 - the committed name stays saved
                 log.warning("人物姓名记忆图待重试 scope=%s: %s", scope_id, exc)

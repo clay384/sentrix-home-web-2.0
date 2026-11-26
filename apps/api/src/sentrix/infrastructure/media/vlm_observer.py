@@ -614,7 +614,8 @@ class OpenAIVlmObserver:
             "用中文返回一个JSON对象：short_caption（一句话）、caption（详细描述）、"
             "ocr_text（可见原文，无则空串）、tags（字符串数组）、entities（明确可辨认的实体名称数组）。"
         )
-        payload = self._chat(prompt, images)
+        calls: list[dict[str, Any]] = []
+        payload = self._chat(prompt, images, observations=calls)
         if payload is None or not _text(payload.get("caption")):
             return None
         return {
@@ -624,15 +625,24 @@ class OpenAIVlmObserver:
             "ocr_text": _text(payload.get("ocr_text")),
             "tags": list(_as_text_tuple(payload.get("tags"))),
             "entities": list(_as_text_tuple(payload.get("entities"))),
+            # 组 VLM 的 token/耗时由调用方记账后剥离，不写进原生记录。
+            "model_calls": calls,
         }
 
-    def _chat(self, prompt: str, image: str | Sequence[str] | None) -> dict[str, Any] | None:
+    def _chat(
+        self,
+        prompt: str,
+        image: str | Sequence[str] | None,
+        *,
+        observations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         return chat_json(
             self._endpoint,
             self._model,
             prompt,
             image,
             self._timeout,
+            observations=observations,
             api_key=self._api_key,
             max_tokens=self._max_tokens,
             json_mode=self._json_mode,

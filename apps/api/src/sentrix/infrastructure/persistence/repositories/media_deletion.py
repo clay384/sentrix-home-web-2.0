@@ -9,6 +9,10 @@ from datetime import UTC, datetime
 
 from sentrix.domain.media.ports import MediaDeletionRecord
 from sentrix.infrastructure.persistence.database import Database
+from sentrix.infrastructure.persistence.repositories.memory_source_search import (
+    purge_projection_rows,
+)
+from sentrix.infrastructure.persistence.repositories.scope_versions import touch_content
 
 
 def _ids(connection: sqlite3.Connection, sql: str, params: tuple[object, ...]) -> tuple[str, ...]:
@@ -275,6 +279,17 @@ class SqliteMediaDeletionRepository:
                         (cluster_id,),
                     )
                     db.execute("DELETE FROM face_clusters WHERE id=? AND status!='confirmed'", (cluster_id,))
+            # 新投影不是权威表：资产/观察/事件/人脸行删掉后，它仍会被 FTS 全表扫到。
+            # 共享事件即使存活，其旧摘要也因证据变更而失效，必须一起清掉。
+            purge_projection_rows(
+                db,
+                root_asset_ids=assets,
+                object_ids=tuple(
+                    dict.fromkeys(
+                        (*assets, *observations, *faces, *events, *affected_events)
+                    )
+                ),
+            )
             real_events = tuple(events)
             if real_events:
                 e = _slots(real_events)
@@ -466,6 +481,8 @@ class SqliteMediaDeletionRepository:
                     "edge_count=(SELECT COUNT(*) FROM memory_graph_edges WHERE scope_id=?) WHERE scope_id=?",
                     (scope, scope, scope),
                 )
+            # 权威内容已删除：读取/搜索一致性只看这个代际，不等外部清理成功。
+            touch_content(db, scope)
             db.execute(
                 "INSERT INTO media_cleanup_jobs"
                 "(asset_id,asset_ids_json,paths_json,sources_json,scope_id,file_name,media_type,deleted_at) "

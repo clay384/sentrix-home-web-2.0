@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from sentrix.api.deps import get_container
-from sentrix.api.routes.media import _video_config_hash, resume_video_job
+from sentrix.api.routes.media import _video_config_hash, reprocess_video_job, resume_video_job
 from sentrix.api.schemas.videos import (
     KeyframeAssetPayload,
     SourceVideoPayload,
@@ -231,7 +231,11 @@ def get_video_scene(scene_id: str, container: Container = Depends(get_container)
 
 
 @router.post("/videos/{asset_id}/reprocess", status_code=202)
-def reprocess_video(asset_id: str, container: Container = Depends(get_container)) -> VideoReprocessResponse:
+def reprocess_video(
+    asset_id: str,
+    force: bool = Query(False),
+    container: Container = Depends(get_container),
+) -> VideoReprocessResponse:
     """兼容旧重处理端点：复用源视频和成功阶段，异步恢复失败/未完成阶段。"""
     asset = _require_video(asset_id, container)
     job = container.video_repository.get_job_for_asset(asset_id)
@@ -269,8 +273,8 @@ def reprocess_video(asset_id: str, container: Container = Depends(get_container)
             ),
         )
     job_id = str(job["job_id"])
-    if job.get("status") not in {"PROCESSING", "COMPLETED"}:
-        job = resume_video_job(container, job_id)
+    if force or job.get("status") not in {"PROCESSING", "COMPLETED"}:
+        job = reprocess_video_job(container, job_id, force=force)
     return VideoReprocessResponse(
         accepted=True, asset_id=asset_id, status=str(job.get("status", "QUEUED")), job_id=job_id
     )

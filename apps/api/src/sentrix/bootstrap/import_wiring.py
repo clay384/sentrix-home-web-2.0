@@ -37,9 +37,11 @@ from sentrix.application.memories.maintain_facts import MaintainFacts
 from sentrix.application.memories.publish_event_document import PublishEventDocument
 from sentrix.application.memories.summarize_event import SummarizeEvent
 from sentrix.application.memories.sync_corrections import ReindexCorrectedMemories, SyncCorrections
+from sentrix.application.media.model_call_ledger import ModelCallLedger
 from sentrix.application.retrieval.index_observation_text import IndexObservationText
 from sentrix.application.retrieval.index_visual import IndexAssetVisual
 from sentrix.domain.media.import_jobs import ImportJob
+from sentrix.domain.media.memory_refs import fingerprint
 from sentrix.domain.media.models import AssetStatus, MediaType, Observation
 from sentrix.domain.memories.graph import GraphBuildStats
 from sentrix.infrastructure.media.source_address import read_source_address
@@ -92,7 +94,13 @@ def build_correction_sync(container: Container) -> SyncCorrections:
         if stats.causal_status == "degraded":
             raise RuntimeError("因果边同步降级，请重试")
 
-    return SyncCorrections(container.memory_corrections, reindex, graph)
+    return SyncCorrections(
+        container.memory_corrections,
+        reindex,
+        graph,
+        refresh_people=container.memory_corrections.refresh_people,
+        source_projection=container.index_memory_sources.refresh_observation,
+    )
 
 
 def build_appearance_sampling(container: Container) -> AppearanceSamplingExecutor:
@@ -343,6 +351,11 @@ def _run_insights(container: Container) -> RunInsights:
     )
 
 
+def build_video_call_ledger(container: Container) -> ModelCallLedger:
+    """视频处理/索引链路的模型调用账本；读取与清理不会写这里。"""
+    return ModelCallLedger(container.settings.data_dir / "model-call-ledger.jsonl")
+
+
 def build_video_scenes(
     container: Container,
     *,
@@ -426,6 +439,28 @@ def _build_video_scenes(
     checkpoint: Callable[[str, int, int, int], None] | None = None,
     resume_event_completed: int = 0,
 ) -> ExtractVideoScenes:
+    ledger = build_video_call_ledger(container)
+
+    def index_video_memory(asset: Asset, memory: dict[str, object]) -> int:
+        # 文本嵌入只在 `_index_text` 真正写向量时算一次模型调用；复用已有 hash 时 rows=0。
+        with ledger.measured(
+            kind="video_text_embedding",
+            stage="SOURCE_MEMORY",
+            model=str(getattr(container.text_embedder, "model_id", "")),
+            scope_id=asset.scope_id,
+            asset_id=asset.id,
+            video_id=asset.id,
+            input_signature=fingerprint(
+                {"asset_id": asset.id, "caption": memory.get("caption"), "transcript": memory.get("transcript")}
+            ),
+        ) as call:
+            rows = importer.index_video_memory(asset, memory)
+            call["counts"] = {"vector_rows": rows}
+            if rows == 0:
+                # 文本 hash 未变或没有文本输入：没有新增嵌入调用。
+                call["status"] = "skipped"
+            return rows
+
     return ExtractVideoScenes(
         assets=container.asset_repository,
         events=container.event_repository,
@@ -435,7 +470,7 @@ def _build_video_scenes(
         observations=container.observation_repository,
         process_image=lambda asset, event_id: importer.process_image(asset, forced_event_id=event_id),
         group_observer=container.vlm_observer,
-        index_video_memory=importer.index_video_memory,
+        index_video_memory=index_video_memory,
         process_group_frame=importer.process_group_frame,
         scene_planner=container.video_scene_planner,
         transcriber=container.audio_transcriber,
@@ -443,6 +478,7 @@ def _build_video_scenes(
         has_memory=lambda asset: bool(container.observation_repository.list_by_asset(asset.id)),
         checkpoint=checkpoint,
         resume_event_completed=resume_event_completed,
+        ledger=ledger,
     )
 
 

@@ -810,8 +810,12 @@ class ImportAssets:
             prepared = replace(prepared, semantics=replace(semantics, place=place))
         return self.commit_image(asset, prepared, forced_event_id=event_id)
 
-    def index_video_memory(self, asset: Asset, memory: dict[str, object]) -> None:
-        """Refresh the existing source observation and its search projections."""
+    def index_video_memory(self, asset: Asset, memory: dict[str, object]) -> int:
+        """Refresh the existing source observation and its search projections.
+
+        返回文本向量实际写入的行数；0 表示嵌入文本没变或没有文本输入，调用方据此
+        记账而不是把「复用」记成一次模型调用。
+        """
         observation = self._import_observation(asset)
         tags, entities = memory.get("tags"), memory.get("entities")
         objects = tuple(
@@ -829,8 +833,9 @@ class ImportAssets:
                 confidence=0.8 if memory["caption"] else 0.0,
             ),
         )
-        self._index_text(observation, None)
+        rows = self._index_text(observation, None)
         self._project_lexical(observation)
+        return rows
 
     def _import_observation(self, asset: Asset, *, source_text: str = "") -> Observation:
         # 重放复用最早的观察，避免重复创建向量、词项和事件归属。

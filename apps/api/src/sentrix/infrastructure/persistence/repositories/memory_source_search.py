@@ -49,6 +49,52 @@ def _locator_json(value: object) -> str:
     return json.dumps(locator, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def purge_projection_rows(
+    connection: sqlite3.Connection,
+    *,
+    root_asset_ids: Sequence[str] = (),
+    object_ids: Sequence[str] = (),
+    scope_id: str = "",
+) -> int:
+    """在调用方事务里清掉不再可交付的视频投影。
+
+    删除/重处理必须与权威写入同一事务：``memory_source_search`` 没有外键，资产行删掉
+    后这些行仍会被 FTS 扫到。这里按 **root**（整片/组/片段都以 root_asset_id 归属）
+    和 **object_id**（共享事件失效后的旧摘要）两种键清，且同步清 FTS 行。
+    """
+    roots = tuple(dict.fromkeys(str(value) for value in root_asset_ids if str(value)))
+    objects = tuple(dict.fromkeys(str(value) for value in object_ids if str(value)))
+    if not roots and not objects:
+        return 0
+    clauses: list[str] = []
+    params: list[object] = []
+    if scope_id:
+        clauses.append("scope_id = ?")
+        params.append(scope_id)
+    parts: list[str] = []
+    if roots:
+        parts.append("root_asset_id IN (" + ",".join("?" for _ in roots) + ")")
+        params.extend(roots)
+    if objects:
+        parts.append("object_id IN (" + ",".join("?" for _ in objects) + ")")
+        params.extend(objects)
+    clauses.append("(" + " OR ".join(parts) + ")")
+    deleted = 0
+    rows = connection.execute(
+        "SELECT id,rowid FROM memory_source_search WHERE " + " AND ".join(clauses),
+        tuple(params),
+    ).fetchall()
+    for row in rows:
+        connection.execute("DELETE FROM memory_source_search_fts WHERE rowid = ?", (int(row["rowid"]),))
+    ids = [str(row["id"]) for row in rows]
+    for start in range(0, len(ids), 500):
+        chunk = tuple(ids[start : start + 500])
+        holes = ",".join("?" for _ in chunk)
+        cursor = connection.execute(f"DELETE FROM memory_source_search WHERE id IN ({holes})", chunk)
+        deleted += int(cursor.rowcount)
+    return deleted
+
+
 def _record_id(
     *,
     scope_id: str,
@@ -351,6 +397,30 @@ class SqliteMemorySourceSearchRepository:
             )
             deleted = self._delete_ids(connection, stale)
         return ReconcileOutcome(**counts, deleted=deleted)
+
+    def purge(
+        self,
+        *,
+        root_asset_ids: Sequence[str] = (),
+        object_ids: Sequence[str] = (),
+        scope_id: str = "",
+    ) -> int:
+        """删除/重处理用的独立事务入口；同事务调用方请用 ``purge_projection_rows``。"""
+        with self._database.connect() as connection, connection:
+            return purge_projection_rows(
+                connection,
+                root_asset_ids=root_asset_ids,
+                object_ids=object_ids,
+                scope_id=scope_id,
+            )
+
+    def count_for_root(self, root_asset_id: str) -> int:
+        with self._database.connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM memory_source_search WHERE root_asset_id = ?",
+                (root_asset_id,),
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     def delete_scope(self, scope_id: str) -> int:
         with self._database.connect() as connection, connection:

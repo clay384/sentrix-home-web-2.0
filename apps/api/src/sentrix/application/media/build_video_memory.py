@@ -44,6 +44,9 @@ def build_video_memory(
             or group.get("selection_group") != selection_group
         ):
             details = observer.observe_group([(Path(frame.path), seconds) for seconds, frame in batch])
+            if isinstance(details, dict):
+                # 调用账本只属于运行时 trace，不写进原生记忆身份。
+                details = {key: value for key, value in details.items() if key != "model_calls"}
             group = {
                 "group_id": group_id,
                 "group_index": index,

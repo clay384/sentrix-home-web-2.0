@@ -60,7 +60,10 @@ from sentrix.domain.retrieval.memory_search import (
 )
 from sentrix.domain.retrieval.models import CandidateHit
 from sentrix.domain.retrieval.ports import LexicalSearch
-from sentrix.infrastructure.persistence.repositories.scope_versions import SqliteScopeVersions
+from sentrix.infrastructure.persistence.repositories.scope_versions import (
+    SqliteScopeVersions,
+    query_embedding_turn,
+)
 
 _STATUS = {
     "ok": ChannelStatus.OK,
@@ -111,6 +114,12 @@ class SearchMemories:
         self._video = video
 
     def execute(
+        self, request: SearchRequest, *, scope_id: str, graph_enabled: bool = False
+    ) -> SearchResult:
+        with query_embedding_turn():
+            return self._execute(request, scope_id=scope_id, graph_enabled=graph_enabled)
+
+    def _execute(
         self, request: SearchRequest, *, scope_id: str, graph_enabled: bool = False
     ) -> SearchResult:
         compiled = self._compiler.compile(request, scope_id=scope_id)
