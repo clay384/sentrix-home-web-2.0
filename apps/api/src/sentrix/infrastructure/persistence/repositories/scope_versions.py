@@ -28,6 +28,8 @@ INDEX_NAMES = (
     "visual_vector",
     "event_document_vector",
     "occurrence_terms",
+    "video_memory",
+    "memory_source_search",
 )
 
 

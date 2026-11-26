@@ -672,7 +672,7 @@ class MemoryReadTools:
                 relation=relation,
                 fields=fields,
                 limit=limit,
-                continuation=str(arguments.get("continuation") or ""),
+                continuation=arguments.get("continuation") or "",
                 handle_ref=ref,
             )
         )

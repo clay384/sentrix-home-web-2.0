@@ -22,6 +22,7 @@ from typing import Any
 from sentrix.domain.media.models import Asset, DerivedAsset, VideoMetadata
 from sentrix.domain.media.ports import VideoProbe
 from sentrix.infrastructure.persistence.database import Database
+from sentrix.infrastructure.persistence.repositories.scope_versions import touch_content
 
 # 写进 ``assets.metadata_json`` 的键。前三个是 1.0 的键名（``processor.py:118-121``），
 # ``video_probe_error`` 是 2.0 加的（探测失败的原因，1.0 那时是整条资产标 failed），
@@ -132,6 +133,13 @@ class SqliteVideoRepository:
                 "ON CONFLICT(video_id, record_id) DO UPDATE SET payload=excluded.payload",
                 (video_id, record_id, json.dumps(dict(payload), ensure_ascii=False, allow_nan=False)),
             )
+            # 原生内容变了就必须在**同一权威事务**里推进 content epoch；
+            # 索引代际由投影成功后的独立步骤推进，失败不回写。
+            row = connection.execute(
+                "SELECT scope_id FROM assets WHERE id = ?", (video_id,)
+            ).fetchone()
+            if row is not None:
+                touch_content(connection, str(row["scope_id"]))
 
     @staticmethod
     def _job_dict(row: sqlite3.Row) -> dict[str, object]:

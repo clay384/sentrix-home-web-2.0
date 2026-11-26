@@ -828,6 +828,43 @@ class Container:
         return SqliteScopeVersions(self.database)
 
     @cached_property
+    def memory_source_search(self):
+        """可重建的跨来源检索投影（迁移 0045）；不是记忆权威。"""
+        from sentrix.infrastructure.persistence.repositories.memory_source_search import (
+            SqliteMemorySourceSearchRepository,
+        )
+
+        return SqliteMemorySourceSearchRepository(self.database)
+
+    @cached_property
+    def index_memory_sources(self):
+        """从已有图片事件/观察与视频原生记录重建共同词法投影；零模型调用。"""
+        from sentrix.application.retrieval.index_memory_sources import IndexMemorySources
+
+        return IndexMemorySources(
+            assets=self.asset_repository,
+            observations=self.observation_repository,
+            events=self.event_repository,
+            documents=self.event_documents,
+            video=self.video_repository,
+            store=self.memory_source_search,
+            versions=self.scope_versions,
+        )
+
+    @cached_property
+    def video_memory_views(self):
+        from sentrix.application.memories.video_memory_view import VideoMemoryViews
+
+        return VideoMemoryViews(
+            assets=self.asset_repository,
+            video=self.video_repository,
+            events=self.event_repository,
+            faces=self.face_repository,
+            places=self.asset_place_repository,
+            versions=self.scope_versions,
+        )
+
+    @cached_property
     def read_memory_views(self):
         """ADR-001 共享读取视图：timeline / search / Agent read_memory 同一份投影。"""
         from sentrix.application.memories.read_memory_view import ReadMemoryViews
@@ -841,6 +878,7 @@ class Container:
             faces=self.face_repository,
             places=self.asset_place_repository,
             versions=self.scope_versions,
+            video=self.video_memory_views,
         )
 
     def dependencies_ready(self) -> tuple[bool, str]:

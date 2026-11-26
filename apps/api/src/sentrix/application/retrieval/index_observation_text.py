@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 from sentrix.domain.media.models import Observation
@@ -107,9 +107,16 @@ def _text_hash(text: str) -> str:
 class IndexObservationText:
     """写入侧。构造参数与 ``IndexAssetVisual`` 对称：embedder + 权威仓储。"""
 
-    def __init__(self, *, embedder: TextEmbedder, vectors: VectorRepository) -> None:
+    def __init__(
+        self,
+        *,
+        embedder: TextEmbedder,
+        vectors: VectorRepository,
+        source_projection: Callable[[str], object] | None = None,
+    ) -> None:
         self._embedder = embedder
         self._vectors = vectors
+        self._source_projection = source_projection
 
     def index_document(self, observation: Observation, chunks: Sequence[TextChunk]) -> TextIndexOutcome:
         rows = 0
@@ -165,6 +172,9 @@ class IndexObservationText:
             # sidecar——那是一次注定拿到零向量的往返。
             return TextIndexOutcome(indexed=False, reason="empty_text")
 
+        # 共同词法投影只读当前字段，零模型调用；失败不影响文本向量主链路。
+        self._project_source(observation.id)
+
         if not force and self._already_indexed(observation, _text_hash(text)):
             return TextIndexOutcome(indexed=True, reason="already_indexed")
 
@@ -188,6 +198,14 @@ class IndexObservationText:
         # 归并进一个事件再写向量（``pipeline.py:324``）。2.0 的事件归并是可选的协作者，
         # 所以这里留一条退路：没有事件就只写观察那两行，语义空间照样可检索。
         return TextIndexOutcome(indexed=True, rows=len(records), reason="" if event_id else "no_event")
+
+    def _project_source(self, observation_id: str) -> None:
+        if self._source_projection is None:
+            return
+        try:
+            self._source_projection(observation_id)
+        except Exception as error:  # noqa: BLE001 - 投影失败不影响文本向量
+            log.warning("观察来源投影失败（observation=%s）: %s", observation_id, error)
 
     def _already_indexed(self, observation: Observation, text_hash: str) -> bool:
         """幂等必须按**内容依赖**判：source_id 存在不等于向量来自当前文本。

@@ -84,6 +84,7 @@ def build_correction_sync(container: Container) -> SyncCorrections:
         container.memory_corrections,
         faces=container.face_repository,
         event_publisher=_event_document_publisher(container),
+        source_projection=container.index_memory_sources.refresh_observation,
     ).reindex
 
     def graph(scope: str) -> None:
@@ -271,6 +272,7 @@ def _event_document_publisher(container: Container) -> Callable[..., object]:
         index=container.vector_index,
         observations=container.observation_repository,
         text_vectors=container.text_vector_repository,
+        source_projection=container.index_memory_sources.refresh_event,
     )
 
     def run(event_id: str, *, summary_source: str = "auto", summary_state: str = "") -> object:
@@ -526,7 +528,11 @@ def _face_enroller(container: Container) -> EnrollFaces:
 
 
 def _text_indexer(container: Container) -> Callable[[Observation, str | None], int]:
-    index = IndexObservationText(embedder=container.text_embedder, vectors=container.text_vector_repository)
+    index = IndexObservationText(
+        embedder=container.text_embedder,
+        vectors=container.text_vector_repository,
+        source_projection=container.index_memory_sources.refresh_observation,
+    )
 
     def run(observation: Observation, event_id: str | None) -> int:
         if observation.source_text:

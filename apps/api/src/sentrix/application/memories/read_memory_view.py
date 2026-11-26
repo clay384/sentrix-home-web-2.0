@@ -22,7 +22,13 @@ from sentrix.domain.identity.identity_policy import occurrence_label, release_na
 from sentrix.domain.identity.models import PersonOccurrenceRecord
 from sentrix.domain.identity.ports import FaceRepository
 from sentrix.domain.media.memory_refs import (
+    IMAGE_ASSET,
+    IMAGE_EVENT_DOCUMENT,
     MAX_REDIRECT_HOPS,
+    VIDEO_ASSET,
+    VIDEO_GROUP,
+    VIDEO_KEYFRAME,
+    VIDEO_SCENE,
     VIEW_POLICY_VERSION,
     MemoryObjectRef,
     ObjectKind,
@@ -30,7 +36,8 @@ from sentrix.domain.media.memory_refs import (
     fingerprint,
     stable_person_label,
 )
-from sentrix.domain.media.models import Asset, Observation
+from sentrix.domain.media.models import Asset, MediaType, Observation
+from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.media.ports import AssetRepository, ObservationRepository
 from sentrix.domain.memories.events import (
     EventContentItem,
@@ -45,6 +52,13 @@ from sentrix.domain.memories.ports import (
     EventDocumentRepository,
     EventParticipantRepository,
     EventRepository,
+)
+from sentrix.application.memories.video_memory_view import (
+    VideoAssetView,
+    VideoFrameView,
+    VideoGroupView,
+    VideoMemoryViews,
+    VideoSceneView,
 )
 from sentrix.domain.places.models import Place
 from sentrix.domain.places.ports import AssetPlaceRepository
@@ -185,6 +199,7 @@ class ReadMemoryViews:
         faces: FaceRepository,
         places: AssetPlaceRepository,
         versions: SqliteScopeVersions,
+        video: VideoMemoryViews | None = None,
     ) -> None:
         self._assets = assets
         self._observations = observations
@@ -194,6 +209,7 @@ class ReadMemoryViews:
         self._faces = faces
         self._places = places
         self._versions = versions
+        self._video = video
 
     def stamp(self, scope_id: str) -> ReadViewStamp:
         version = self._versions.get(scope_id)
@@ -203,6 +219,38 @@ class ReadMemoryViews:
             content_generation=version.content_generation,
             index_generations=dict(version.index_generations),
         )
+
+    # ---- 视频来源判别（读取前先确认来源，不把视频组当图片事件） ----------
+
+    def event_source_kind(self, event_id: str) -> str:
+        if ":group:" in event_id:
+            return VIDEO_GROUP
+        event = self._events.get(event_id)
+        if event is not None and event.source_type == "video_scene":
+            return VIDEO_SCENE
+        return IMAGE_EVENT_DOCUMENT
+
+    def asset_source_kind(self, asset_id: str) -> str:
+        asset = self._assets.get(asset_id)
+        if asset is None:
+            return IMAGE_ASSET
+        if asset.parent_asset_id and asset.derived_kind == KEYFRAME_DERIVED_KIND:
+            return VIDEO_KEYFRAME
+        if asset.media_type is MediaType.VIDEO:
+            return VIDEO_ASSET
+        return IMAGE_ASSET
+
+    def video_group(self, group_id: str, *, scope_id: str, video_id: str = "") -> VideoGroupView | None:
+        return self._video.group(group_id, scope_id=scope_id, video_id=video_id) if self._video else None
+
+    def video_scene(self, scene_id: str, *, scope_id: str) -> VideoSceneView | None:
+        return self._video.scene(scene_id, scope_id=scope_id) if self._video else None
+
+    def video_asset(self, video_id: str, *, scope_id: str) -> VideoAssetView | None:
+        return self._video.source_asset(video_id, scope_id=scope_id) if self._video else None
+
+    def video_frame(self, frame_id: str, *, scope_id: str) -> VideoFrameView | None:
+        return self._video.frame(frame_id, scope_id=scope_id) if self._video else None
 
     # ---- 事件 -----------------------------------------------------------
 

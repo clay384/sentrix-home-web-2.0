@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sentrix.application.retrieval.index_observation_text import compose_text
@@ -57,15 +58,19 @@ class IndexEventDocument:
         index: VectorIndex | None = None,
         observations: ObservationRepository | None = None,
         text_vectors: VectorRepository | None = None,
+        source_projection: Callable[[str], object] | None = None,
     ) -> None:
         self._embedder = embedder
         self._vectors = vectors
         self._index = index
         self._observations = observations
         self._text_vectors = text_vectors
+        self._source_projection = source_projection
         self._cache: dict[str, tuple[float, ...]] = {}
 
     def execute(self, document: EventDocument) -> EventIndexOutcome:
+        # 派生词法投影与向量独立：先按当前文档重建共同检索记录，再处理向量。
+        self._project_source(document.event_id)
         existing = self._vectors.get(
             space=scheme.EVENT_DOCUMENT_SPACE,
             source_type=EVENT_SOURCE,
@@ -123,6 +128,14 @@ class IndexEventDocument:
         self._vectors.upsert(record)
         self._mirror(record)
         return EventIndexOutcome(indexed=True, reused_observation_vector=reused)
+
+    def _project_source(self, event_id: str) -> None:
+        if self._source_projection is None:
+            return
+        try:
+            self._source_projection(event_id)
+        except Exception as error:  # noqa: BLE001 - 投影失败不应阻断事件文档向量
+            log.warning("事件来源投影失败（event=%s）: %s", event_id, error)
 
     def _canonical_text(self, document: EventDocument) -> tuple[str, bool]:
         if len(document.members) == 1 and self._observations is not None:

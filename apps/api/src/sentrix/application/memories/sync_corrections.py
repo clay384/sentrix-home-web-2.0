@@ -34,6 +34,7 @@ class ReindexCorrectedMemories:
         corrections: MemoryCorrectionRepository,
         faces: FaceRepository | None = None,
         event_publisher: Callable[[str], object] | None = None,
+        source_projection: Callable[[str], object] | None = None,
     ) -> None:
         self.observations = observations
         self.events = events
@@ -43,6 +44,7 @@ class ReindexCorrectedMemories:
         self.corrections = corrections
         self.faces = faces
         self.event_publisher = event_publisher
+        self.source_projection = source_projection
 
     def reindex(self, scope: str) -> None:
         observations = [
@@ -50,7 +52,11 @@ class ReindexCorrectedMemories:
             for oid in self.corrections.affected_observations(scope)
             if (o := self.observations.get(oid)) is not None
         ]
-        index = IndexObservationText(embedder=self.embedder, vectors=self.vectors)
+        index = IndexObservationText(
+            embedder=self.embedder,
+            vectors=self.vectors,
+            source_projection=self.source_projection,
+        )
         events = self.events.events_for_observations([o.id for o in observations])
         for observation in observations:
             self.lexical.refresh_from_observation(observation)
