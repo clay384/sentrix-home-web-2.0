@@ -209,11 +209,25 @@ def _active_jobs(runtime: dict[str, Any]) -> list[dict[str, Any]]:
     return active
 
 
-def _model_capability(identity: dict[str, Any]) -> dict[str, Any]:
+def _model_capability(identity: dict[str, Any], runtime: dict[str, Any] | None = None) -> dict[str, Any]:
     base_url = identity.get("agent", {}).get("base_url") or identity.get("vlm", {}).get("base_url")
+    expected = identity.get("agent", {}).get("endpoint_model")
+    # 候选服务的诊断已经在自己的鉴权环境里探测过模型端点；云端密钥只在服务
+    # 进程内，评测脚本不能也不该拿它再直连一次 /models。
+    diagnostics = (runtime or {}).get("diagnostics") or {}
+    runtime_configuration = diagnostics.get("runtime_configuration") or {}
+    if (
+        diagnostics.get("models_endpoint") == "ok"
+        and runtime_configuration.get("vlm_model") == expected
+    ):
+        return {
+            "status": "ok",
+            "source": "candidate_diagnostics",
+            "served_models": [expected],
+            "expected": expected,
+        }
     if not base_url:
         return {"status": "missing_base_url", "served_models": [], "expected": None}
-    expected = identity.get("agent", {}).get("endpoint_model")
     try:
         payload = http_json(str(base_url).rstrip("/") + "/models", timeout=15)
     except ToolError as error:
@@ -537,7 +551,7 @@ def inspect(config: dict[str, Any], out: Path) -> dict[str, Any]:
             problems.append(f"photobench_qa_set_missing:{set_name}")
 
     identity, identity_problems = _resolve_identity(config, runtime, strict=True)
-    capability = _model_capability(identity)
+    capability = _model_capability(identity, runtime)
     identity["model_capability"] = capability
     if capability["status"] == "model_not_listed":
         identity_problems.append("vlm_endpoint_model_not_listed")
