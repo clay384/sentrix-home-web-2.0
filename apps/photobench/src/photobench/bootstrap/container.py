@@ -143,6 +143,19 @@ class Container:
             settings.config_root / "qa_task_actions.json",
         )
 
+        def model_api_key(endpoint: str) -> str:
+            """模型端点与 Judge 同 host 时复用评测级 key。
+
+            云端模型端点（ARK）需要 Bearer 才能探活/列模型；PhotoBench 的推理
+            provider 原本不拿 key，qa_eval 前的 health 检查因此 401。只在 host
+            与 judge_url 完全一致时复用，避免把 Judge key 发给另一个端点。
+            """
+            endpoint_host = urlparse(endpoint).netloc
+            judge_host = urlparse(str(config.judge_url or "")).netloc
+            if endpoint_host and endpoint_host == judge_host:
+                return str(config.judge_api_key or "")
+            return ""
+
         def lifecycle_provider(manager_url: str) -> LifecycleProvider:
             """有 Manager 就是 ``ManagerLifecycleProvider``，没有就是 ``Unavailable``。
 
@@ -164,6 +177,7 @@ class Container:
                 model_base_url,
                 manager_url=manager_url,
                 api_mode="generic",
+                api_key=model_api_key(model_base_url),
                 timeout=_CURRENT_MODEL_TIMEOUT,
             ).inference
 
@@ -181,6 +195,7 @@ class Container:
                 resolved,
                 manager_url=manager_url,
                 api_mode="generic",
+                api_key=model_api_key(resolved),
                 timeout=_CURRENT_MODEL_TIMEOUT,
             ).inference
             return RuntimeProviders(
@@ -202,7 +217,11 @@ class Container:
                 telemetry_services=services_from_connection(connection),
             )
             return RuntimeProviders(
-                inference=create_runtime_providers(endpoint, manager_url=manager).inference,
+                inference=create_runtime_providers(
+                    endpoint,
+                    manager_url=manager,
+                    api_key=model_api_key(endpoint),
+                ).inference,
                 lifecycle=selected.lifecycle,
                 telemetry=selected.telemetry,
                 source=selected.source,
