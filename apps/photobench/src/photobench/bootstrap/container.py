@@ -319,6 +319,7 @@ class Container:
             return RunExecution(
                 client=run_client,
                 runtime_snapshot=snapshot,
+                external_sentrix_health=settings.sentrix_external_process,
                 albums=album_source,
                 writer=result_writer,
                 lifecycle=providers.lifecycle,

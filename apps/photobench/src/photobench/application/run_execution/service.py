@@ -387,6 +387,9 @@ class RunExecution:
     #: 选中的遥测来源（``select_runtime_providers`` 的 ``source``）。写进 run.json
     #: 供读侧与运维判断这轮的数字是什么口径（1.0 ``:1977`` 的 ``telemetry_source``）。
     runtime_snapshot: RunRuntimeSnapshot | None = None
+    #: 外部 Sentrix 进程模式：模型活在 Sentrix 内，QA 前的健康门禁应看
+    #: Sentrix diagnostics，而不是直连云端模型的 /models（ARK plan 端点不提供）。
+    external_sentrix_health: bool = False
     telemetry_source: str = ""
     telemetry_history_enabled: bool = False
     #: 召回图 → data URL 的实现（要用 PIL）。由装配点注入，application 不许 import PIL。
@@ -2153,6 +2156,24 @@ class RunExecution:
         except ValueError:
             return None
 
+    def _probe_qa_health(self) -> str | None:
+        """入 QA 前的健康门禁。
+
+        外部 Sentrix 模式下模型不在 PhotoBench 可见的端点里：直连云端
+        ``/models`` 会因 plan 端点不提供该路由而 401/400，不能当作模型故障。
+        此时以 Sentrix 自己的 diagnostics 为准；其它模式保持原端点探活。
+        """
+        if not self.external_sentrix_health:
+            return self._probe_endpoint_health()
+        try:
+            payload = self.client.diagnostics(timeout=15) or {}
+        except Exception as error:  # noqa: BLE001 —— 探活失败本身就是答案
+            return f"external Sentrix diagnostics failed: {error}"
+        status = str(payload.get("status") or "").strip().lower()
+        if status and status not in {"ok", "ready", "healthy", "degraded"}:
+            return f"external Sentrix status={status}"
+        return None
+
     def _probe_endpoint_health(self) -> str | None:
         """端点探活的**失败原因**；健康时返回 ``None``。1.0 ``:3797-3809``。
 
@@ -2241,7 +2262,7 @@ class RunExecution:
         # 不回话的端点上，产出的是一份**看起来正常**的废数据，那比直接失败更糟
         # （2026-10-10 那轮 18:13 起端点连续 13 题 503/Connection refused，
         #  而整轮照常往下跑、只在每题上留一句「模型服务当前不可用」）。
-        health_error = self._probe_endpoint_health()
+        health_error = self._probe_qa_health()
         if health_error:
             raise RuntimeError(f"model service is unhealthy before QA evaluation: {health_error}")
         scope_id = str(state.get("scope_id"))
