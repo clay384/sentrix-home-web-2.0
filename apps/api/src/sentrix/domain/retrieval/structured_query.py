@@ -11,11 +11,10 @@ SQL 才是执行。这里做的是前一半；后一半在 ``infrastructure`` �
 
 ## 三处与 1.0 的差异，每处都有理由
 
-**一、``derived_kind`` 那一句省掉。** 1.0 的 ``_base_query`` 带
+**一、``derived_kind`` 只数原始素材。** 1.0 的 ``_base_query`` 带
 ``COALESCE(a.derived_kind, '') = ''``，意思是「只要原始资产，不要派生件（预览图、转码）」。
-**2.0 根本没有派生资产**：``assets`` 表没有 ``derived_kind``、也没有 ``parent_asset_id``
-（实测 ``PRAGMA table_info``）。照抄那一列会直接报「no such column」；省掉它
-**不改变任何结果**——因为没有派生件可筛。
+视频接入后 ``assets`` 表已有 ``derived_kind`` / ``parent_asset_id``：关键帧是
+``media_type='image'`` 的派生资产。统计必须沿用这条排除，否则帧会被当成新素材。
 
 **二、媒体类型的默认值与 1.0 不同点在于「空」的含义。** 1.0 的 ``_media`` 在没有
 media 约束时返回空的两个列表，于是那条 WHERE 不出现——**不过滤**。这一条照抄。
@@ -91,6 +90,8 @@ class StructuredFilter:
     entity_ids: tuple[str, ...] = ()
     media_include: tuple[str, ...] = ()
     media_exclude: tuple[str, ...] = ()
+    #: 只数原始素材；派生关键帧/转码不算新素材（1.0 的 ``derived_kind=''`` 条件）。
+    original_only: bool = True
     # 1.0 的区间是**左闭右开**（``captured_at >= start AND captured_at < end``）。
     time_start: str | None = None
     time_end: str | None = None
@@ -158,6 +159,7 @@ def derive_filter(spec: QuerySpec, *, scope_id: str | None = None) -> Structured
         entity_ids=tuple(dict.fromkeys(entity_ids)),
         media_include=tuple(media_include),
         media_exclude=tuple(media_exclude),
+        original_only=True,
         time_start=time_start,
         time_end=time_end,
         place=place,

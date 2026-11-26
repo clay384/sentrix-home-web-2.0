@@ -36,3 +36,55 @@ def test_missing_declaration_is_invalid() -> None:
     value, error = parse_initial_search("{}")
     assert value is None
     assert error == "invalid_planner_action"
+
+
+def test_image_first_search_keeps_the_default_limit_and_shape() -> None:
+    value, error = parse_initial_search(
+        _payload(initial_search={"query": "海边", "granularity": "event", "limit": 20})
+    )
+    assert error == ""
+    assert value == {"query": "海边", "granularity": "event", "limit": 20}
+
+
+def test_video_modalities_and_sources_are_passed_through() -> None:
+    value, error = parse_initial_search(
+        _payload(
+            initial_search={
+                "query": "妈妈 说了什么",
+                "granularity": "event",
+                "limit": 20,
+                "modalities": ["video"],
+                "content_sources": ["transcript", "group_description"],
+            }
+        )
+    )
+    assert error == ""
+    assert value == {
+        "query": "妈妈 说了什么",
+        "granularity": "event",
+        "limit": 20,
+        "modalities": ["video"],
+        "content_sources": ["transcript", "group_description"],
+    }
+
+
+def test_unknown_modality_is_reported_without_losing_requirements() -> None:
+    value, error = parse_initial_search(
+        _payload(initial_search={"query": "海边", "granularity": "asset", "modalities": ["audio"]})
+    )
+    assert value is None
+    assert error == "invalid_initial_search_modalities"
+
+
+def test_unknown_content_source_is_reported() -> None:
+    value, error = parse_initial_search(
+        _payload(
+            initial_search={
+                "query": "海边",
+                "granularity": "asset",
+                "content_sources": ["made_up_source"],
+            }
+        )
+    )
+    assert value is None
+    assert error == "invalid_initial_search_sources"

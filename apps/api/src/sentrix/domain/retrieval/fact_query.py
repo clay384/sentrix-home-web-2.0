@@ -66,6 +66,11 @@ class FactSubject(StrEnum):
 # 用值的集合做白名单，两个版本上行为一致，也不必依赖那个版本差异。
 _OPERATION_VALUES = frozenset(item.value for item in FactOperation)
 _SUBJECT_VALUES = frozenset(item.value for item in FactSubject)
+#: 曾经出现在工具 schema 里、但没有确切原生语义的说法。明确拒绝，不用 topK 冒充。
+_UNSUPPORTED_SUBJECTS: Mapping[str, str] = {
+    "event_record": "event_count_not_supported",
+    "person_confirmed_asset": "person_confirmed_asset_not_supported",
+}
 
 # 分组键白名单。``status`` 只对 ``processing`` 开放——按处理状态分组问的是导入流水线，
 # 与「这个相册里有什么」不是同一个问题，两边的键因此不共用一张表。
@@ -123,6 +128,8 @@ def parse_fact_arguments(arguments: Mapping[str, Any]) -> FactRequest | FactReje
         return FactRejection("unsupported_filter", "unsupported_filter")
     if operation not in _OPERATION_VALUES:
         return FactRejection("unsupported_operation", "unsupported_operation")
+    if subject in _UNSUPPORTED_SUBJECTS:
+        return FactRejection("unsupported_subject", _UNSUPPORTED_SUBJECTS[subject])
     if subject not in _SUBJECT_VALUES:
         return FactRejection("unsupported_subject", "unsupported_subject")
 

@@ -1,6 +1,16 @@
 from __future__ import annotations
 
+import pytest
+
 from sentrix.application.memories.read_memory_view import ReadMemoryViews
+from sentrix.domain.media.memory_refs import (
+    NativeSourceMissing,
+    NativeSourceStale,
+    MemoryObjectRef,
+    ObjectKind,
+    fingerprint,
+    validate_native_source,
+)
 from sentrix.domain.memories.events import EventRecord
 
 
@@ -113,3 +123,42 @@ def test_cross_scope_event_is_not_returned() -> None:
     view = _views({}).event("missing", scope_id="s")
     assert view is not None
     assert view.stale_reason == "event_missing_or_cross_scope"
+
+
+class _NativeReader:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def read_native(self, source_kind, object_id, root_asset_id):
+        return self.payload
+
+
+def _video_group_ref(payload) -> MemoryObjectRef:
+    return MemoryObjectRef(
+        object_kind=ObjectKind.EVENT,
+        scope_id="s",
+        object_id="video1:group:0",
+        source_kind="video_group",
+        root_asset_id="video1",
+        read_fingerprint=fingerprint(payload),
+    )
+
+
+def test_video_group_ref_needs_a_root_but_not_a_document_id() -> None:
+    payload = {"scope_id": "s", "group_id": "video1:group:0"}
+    ref = _video_group_ref(payload)
+    assert ref.document_id == ""
+    assert validate_native_source(ref, scope_id="s", reader=_NativeReader(payload)) is ref
+
+
+def test_video_native_missing_or_changed_is_rejected() -> None:
+    payload = {"scope_id": "s", "group_id": "video1:group:0"}
+    ref = _video_group_ref(payload)
+    with pytest.raises(NativeSourceMissing):
+        validate_native_source(ref, scope_id="s", reader=_NativeReader(None))
+    with pytest.raises(NativeSourceStale):
+        validate_native_source(
+            ref,
+            scope_id="s",
+            reader=_NativeReader({**payload, "caption": "已变化"}),
+        )

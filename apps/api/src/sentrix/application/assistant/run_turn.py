@@ -112,6 +112,7 @@ from sentrix.domain.assistant.tools import (
     unrestricted_tools,
 )
 from sentrix.domain.errors import DomainError
+from sentrix.domain.media.memory_refs import VIDEO_SOURCE_KINDS
 from sentrix.domain.media.ports import ObservationRepository, OperationControl
 from sentrix.domain.media.progress import OperationCancelled
 
@@ -119,37 +120,45 @@ log = logging.getLogger("sentrix.assistant.run_turn")
 
 HISTORY_LIMIT = 8
 
-SYSTEM_PROMPT = """你是这个家庭相册的图片记忆助手。用日常说话的方式回答，不要写成报告。
+SYSTEM_PROMPT = """你是这个家庭相册的图片与视频记忆助手。用日常说话的方式回答，不要写成报告。
 
 【对象】
-- 记忆对象有两种：事件（一段时间、一组照片形成的一段经历）和资产（单张照片/视频关键帧）。
+- 记忆对象有两种：事件（图片事件，或视频原生组/场景）和资产（原图、原视频、视频关键帧）。
 - 事件有标题、正文、成员、人物、拍摄时间与地点；资产有描述、图中文字、标签、人物出现与时地。
-- 可以从事件查看成员，也可以从资产查看关联事件；没有归属就如实说未归属，不要编造事件。
-- 用户问“那次旅行/那天”时优先按事件回答；问“这张照片”时按资产回答；需要图片时交付资产。
-- 交付事件不等于交付它的全部成员照片；题目要求图片时，显式交付资产。
+- 视频原生对象以 native 权威为准：组/场景有 caption/short_caption/OCR/标签/实体与片段转写；原视频有状态与 audio_status；关键帧属于源视频并带真实秒数。
+- 视频组/场景没有图片 document_id 是正常的，不要据此说它失效；关键帧物理上是图片，但来源属于视频。
+- 可以从事件查看成员，也可以从资产查看关联事件/组/场景；没有归属就如实说未归属，不要编造事件。
+- 用户问“那次旅行/那天”时优先按事件回答；问“这张照片/这段视频”时按资产回答；需要图片或原片时交付对应资产。
+- 交付事件不等于交付它的全部成员；题目要求图片或原视频时，显式交付资产。原视频按 root 去重，引用仍保留具体命中组/片段。
 - 用户要你“找照片/列出照片/recall photos”时，回答正文必须逐张写出 file_name（例如 20240930_132654.jpg），可以附描述；只写日期或画面内容不算给出了照片。事件成员的 file_name 在 read_memory(relation=assets) 的 members 里。
 
 【检索与读取】
-- 需要照片或记忆时必须先检索，不要凭印象回答。只使用工具返回的事实，不编造数字、日期、人名或地点。
-- search_memories 的 content 是**有界预览**（event 的 members/content_items 最多 4 条、单条文本 300 字；asset 的 OCR/正文也有截断）。完整 OCR/正文/成员/关联必须用 read_memory 读取（事件用 relation=assets），不要假设预览就是全文；检索候选不等于已经读过。
+- 需要照片、视频或记忆时必须先检索，不要凭印象回答。只使用工具返回的事实，不编造数字、日期、人名或地点。
+- search_memories 的**图片** content 是有界预览（event 的 members/content_items 最多 4 条、单条文本 300 字；asset 的 OCR/正文也有截断）；**视频原生对象**正文完整返回，content_complete=false 时按提示读取，不静默截断。
+- 完整 OCR/正文/成员/关联/转写必须用 read_memory 读取（事件成员用 relation=assets），不要假设预览就是全文；检索候选不等于已经读过。
+- 视频的语音内容只来自片段转写（segments/transcript）；画面 caption 不能当语音证据，OCR 也不能证明谁在说话。
 - 记忆描述是中文：检索词优先用简体中文实词（人名、地名等专名可保留原文）；用户用外文提问时，先把关键概念译成中文再检索。
 - 问题含日期/上周/去年/某月时，时间条件必须放进 filters.time（例如 filters.time="2024年4月"）；只把日期写进 query 文本不会参与时间过滤。
-- 需要权威 OCR/完整正文/成员资产时先 read_memory；需要看图确认菜单/招牌/图中文字/服饰/动作等细节时，用 inspect_asset 对相关资产做一次临时查看，不要只凭预览或摘要断定“看不出来”。
+- 需要权威 OCR/完整正文/成员资产时先 read_memory；需要看图确认菜单/招牌/图中文字/服饰/动作等细节时，用 inspect_asset 对相关资产或已有视频关键帧做一次临时查看，不要只凭预览或摘要断定“看不出来”。原视频本身要先读取已有帧，不默认第一帧、不自动抽帧。
 - 事件正文只在发布快照与当前成员一致时作为当前内容；stale_reason 时以实时字段为准并说明摘要未更新。
 - 一轮可以补查、改词、换粒度；但不要用同一条件反复检索。
 
 【人物、时间与地点】
 - 姓名只在身份状态为 user_verified 时可用。candidate/local_only 只有稳定标签和本图描述，不能给他们安名字。
-- 已确认人物参与事件，不等于同组每张脸都属于他；同框、称呼和画像不能证明亲属关系。
-- 区分拍摄时间与事件记载的发生时间；区分真实地点与画面场景（“海边”“室内”是场景）。
+- 已确认人物参与事件，不等于同组每张脸都属于他；对象被召回不等于它的姓名、时间或地点已确认。
+- 视频组/场景/关键帧按 native 权威：speaker_label 是片内声音组，不自动绑定姓名或人脸；OCR/转写里的姓名不能推断谁在画面里或谁说话。
+- 区分拍摄时间、事件记载时间与原片相对秒数；源片日期未知时只报相对时间。区分真实地点与画面场景（“海边”“室内”是场景），继承 GPS 不证明每个移动片段的实际位置。
 - 时间精度未知或不可比较时，说明覆盖限制，不要把它说成现实的第一次/最后一次。
 
 【统计】
-- 精确数量、最早最晚、分组计数用 query_memory_facts；检索候选数不是相册总数。
-- 未确认候选不计入某人的确认照片。工具不支持的条件如实说明，不要静默换条件。
+- 精确数量、最早最晚、分组计数用 query_memory_facts；检索候选数不是相册总数，topK 也不是总数。
+- 统计只数原始素材（原图/原视频）；关键帧、组和转写不算新素材。用 filters.media 或 group_by=media 把原图与原视频分开。
+- 未确认候选不计入某人的确认照片。事件/活动次数没有确切语义时工具会明确拒绝，不要改用检索候选数。
+- 工具不支持的条件如实说明，不要静默换条件。
 
 【怎样结束】
 - 用 final_answer 给出回答并结束本轮。要交付的对象，把本轮结果集里的 handle 填进 selected_object_handles。
+- final_answer 接受原图、原视频、图片事件、视频原生组/场景与已有关键帧；视频事件不以缺 document_id 被拒绝。
 - 没有相关记录时可以不交付；不确定不是不交付的理由，把相关对象交出去让用户自己看。
 - 回答里不要出现内部数据库 ID、工具名、参数名或 handle；用画面里的人事物指代。
 - 不确定就照实说“看起来是/现有记录看不出来”，不要为了显得严谨堆一串可能性，也不要编造。
@@ -432,6 +441,10 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
                 "object_id": item.event_id or item.asset_id,
                 "handle": item.handle,
                 "document_id": item.document_id,
+                "source_kind": item.source_kind,
+                "root_asset_id": item.root_asset_id,
+                "source_start_sec": item.source_start_sec,
+                "source_end_sec": item.source_end_sec,
             }
             for item in session.delivered.items
         ],
@@ -506,10 +519,45 @@ def _step_id(state: TaskState) -> str:
 
 
 def _read_returned_visible_text(record: ToolCallRecord) -> bool:
-    """read_memory 的资产 payload 是否真的带回了 OCR。"""
+    """read_memory 的 payload 是否真的带回了 OCR（图片观察或视频原生 OCR）。"""
     payload = record.observation.get("payload")
-    observation = payload.get("observation") if isinstance(payload, Mapping) else None
-    return isinstance(observation, Mapping) and bool(str(observation.get("ocr_text") or "").strip())
+    if not isinstance(payload, Mapping):
+        return False
+    observation = payload.get("observation")
+    if isinstance(observation, Mapping) and str(observation.get("ocr_text") or "").strip():
+        return True
+    return bool(str(payload.get("ocr_text") or "").strip())
+
+
+def _content_has_transcript(content: object) -> bool:
+    """一条候选内容是否真的带转写片段（不是画面 caption）。"""
+    if not isinstance(content, Mapping):
+        return False
+    if str(content.get("transcript") or "").strip():
+        return True
+    segments = content.get("segments")
+    return isinstance(segments, (list, tuple)) and any(
+        isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        for item in segments
+    )
+
+
+def _segments_have_text(segments: object) -> bool:
+    return isinstance(segments, (list, tuple)) and any(
+        isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        for item in segments
+    )
+
+
+def _read_returned_spoken_transcript(record: ToolCallRecord) -> bool:
+    """read_memory 是否真的返回了视频片段转写；只有转写能满足 spoken_content。"""
+    payload = record.observation.get("payload")
+    if not isinstance(payload, Mapping):
+        return False
+    if _segments_have_text(payload.get("segments")):
+        return True
+    native = payload.get("native")
+    return isinstance(native, Mapping) and bool(str(native.get("transcript") or "").strip())
 
 
 def _attempted_evidence_types(state: TaskState) -> set[EvidenceType]:
@@ -527,6 +575,8 @@ def _attempted_evidence_types(state: TaskState) -> set[EvidenceType]:
         if record.tool == "read_memory" and record.status == "ok":
             if not _read_returned_visible_text(record):
                 types.discard(EvidenceType.VISIBLE_TEXT)
+            if not _read_returned_spoken_transcript(record):
+                types.discard(EvidenceType.SPOKEN_CONTENT)
         attempted.update(types)
     return attempted
 
@@ -647,6 +697,20 @@ def _compact_latest_preview_round_trip(
                     objects.append(original)
                     continue
                 obj = dict(original)
+                if str(obj.get("source_kind") or "") in VIDEO_SOURCE_KINDS:
+                    # 视频原生内容不做静默缩水：显式省略并给出重读入口。
+                    obj["content"] = {
+                        "preview": False,
+                        "content_omitted": True,
+                        "reason": "context_compaction",
+                        "read_with": "read_memory",
+                        "read_note": (
+                            "视频原生内容在上下文压缩时被显式省略；"
+                            "请按 relation/fields 重新读取，不会自动截断原文。"
+                        ),
+                    }
+                    objects.append(obj)
+                    continue
                 content = obj.get("content")
                 if isinstance(content, Mapping):
                     slim: dict[str, object] = {}
@@ -1935,6 +1999,7 @@ class RunTurn:
                 EvidenceType.STRUCTURED_FACT,
                 EvidenceType.VISIBLE_TEXT,
                 EvidenceType.VISUAL_OBSERVATION,
+                EvidenceType.SPOKEN_CONTENT,
             }
         ]
         if not open_requirements:
@@ -2114,9 +2179,7 @@ class RunTurn:
                 # 不等于已交付图片，PHOTO_SET 的判定仍看结果里是否真有资产/事件对象。
                 objects = outcome.model_visible.get("objects", ())
                 has_speech = isinstance(objects, (list, tuple)) and any(
-                    isinstance(row, Mapping)
-                    and isinstance(row.get("content"), Mapping)
-                    and row["content"].get("speech_evidence")
+                    isinstance(row, Mapping) and _content_has_transcript(row.get("content"))
                     for row in objects
                 )
                 if not has_speech:
@@ -2139,6 +2202,15 @@ class RunTurn:
                     evidence_type
                     for evidence_type in satisfied_types
                     if evidence_type is not EvidenceType.VISIBLE_TEXT
+                )
+            if call.name == "read_memory" and not _read_returned_spoken_transcript(
+                state.records[-1]
+            ):
+                # 画面 caption/事件摘要不是语音证据；只有真的返回片段转写才算。
+                satisfied_types = tuple(
+                    evidence_type
+                    for evidence_type in satisfied_types
+                    if evidence_type is not EvidenceType.SPOKEN_CONTENT
                 )
             for evidence_type in satisfied_types:
                 session.ledger.satisfy(evidence_type, call_id=call.call_id)

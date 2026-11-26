@@ -50,6 +50,11 @@ class AttachmentSummary(BaseModel):
     source_id: str = ""
     title: str = ""
     source_timestamp: str = ""
+    # 原生来源与定位；视频秒数与文本 offset 分开，不互相冒充。
+    source_kind: str = ""
+    root_asset_id: str = ""
+    source_start_sec: float | None = None
+    source_end_sec: float | None = None
     offset: int = 0
     end_offset: int = 0
     excerpt: str = ""

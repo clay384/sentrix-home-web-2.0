@@ -71,6 +71,12 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _segments_have_text(segments: object) -> bool:
+    return isinstance(segments, (list, tuple)) and any(
+        isinstance(item, Mapping) and _text(item.get("text")) for item in segments
+    )
+
+
 def _scope_from_filters(filters: Mapping[str, Any]) -> dict[str, str]:
     """只保留 scope 四键。工具可能应用了 media 等过滤，那不是 scope。"""
     scope: dict[str, str] = {}
@@ -167,6 +173,15 @@ def _retrieval_facts(record: ToolCallRecord) -> list[Fact]:
                     name = _text(person.get("name")) if isinstance(person, Mapping) else _text(person)
                     if not name:
                         continue
+                    # 对象被召回不等于姓名已确认：只把授权状态的出现当人物事实；
+                    # candidate/local_only 的稳定标签不是姓名。
+                    state = (
+                        _text(person.get("identity_state"))
+                        if isinstance(person, Mapping)
+                        else ""
+                    )
+                    if state and state not in {"user_verified", "auto_trusted"}:
+                        continue
                     facts.append(
                         Fact(
                             fact_type="object_person",
@@ -194,6 +209,28 @@ def _retrieval_facts(record: ToolCallRecord) -> list[Fact]:
                         value_type=RequirementValueType.DESCRIPTION,
                         value=description,
                         scope=scope,
+                        provenance=f"{record.call_id}:{handle}",
+                        confidence=1.0,
+                    )
+                )
+            transcript = _text(content.get("transcript"))
+            if not transcript and _segments_have_text(content.get("segments")):
+                transcript = " ".join(
+                    _text(segment.get("text"))
+                    for segment in content.get("segments") or ()
+                    if isinstance(segment, Mapping) and _text(segment.get("text"))
+                )
+            if transcript:
+                facts.append(
+                    Fact(
+                        fact_type="speech_transcript",
+                        value_type=RequirementValueType.DESCRIPTION,
+                        value=transcript,
+                        scope={
+                            **scope,
+                            "event": _text(content.get("group_id"))
+                            or _text(content.get("video_id")),
+                        },
                         provenance=f"{record.call_id}:{handle}",
                         confidence=1.0,
                     )
@@ -576,12 +613,34 @@ def _read_memory_facts(record: ToolCallRecord) -> list[Fact]:
             )
         )
     ocr_text = _text(observation.get("ocr_text")) if isinstance(observation, Mapping) else ""
+    if not ocr_text:
+        ocr_text = _text(payload.get("ocr_text"))
     if ocr_text:
         facts.append(
             Fact(
                 fact_type="visible_text",
                 value_type=RequirementValueType.DESCRIPTION,
                 value=ocr_text,
+                provenance=f"{record.call_id}:{handle}",
+                confidence=1.0,
+            )
+        )
+    transcript = ""
+    if _segments_have_text(payload.get("segments")):
+        transcript = " ".join(
+            _text(segment.get("text"))
+            for segment in payload.get("segments") or ()
+            if isinstance(segment, Mapping) and _text(segment.get("text"))
+        )
+    if not transcript:
+        native = payload.get("native")
+        transcript = _text(native.get("transcript")) if isinstance(native, Mapping) else ""
+    if transcript:
+        facts.append(
+            Fact(
+                fact_type="read_transcript",
+                value_type=RequirementValueType.DESCRIPTION,
+                value=transcript,
                 provenance=f"{record.call_id}:{handle}",
                 confidence=1.0,
             )
@@ -672,6 +731,17 @@ def _has_conflicting_values(facts: Sequence[Fact]) -> bool:
     return any(len(values) > 1 for values in grouped.values())
 
 
+#: 证据类型只接受**实际返回的来源值类型**，不能按 value_type 混用：
+#: 画面 caption 是 description，但不能满足 spoken_content；召回的人物字段也不能
+#: 满足 photo_identity（对象被召回不等于姓名已确认）。
+_EVIDENCE_FACT_TYPES: Mapping[EvidenceType, frozenset[str]] = {
+    EvidenceType.SPOKEN_CONTENT: frozenset({"speech_transcript", "read_transcript"}),
+    EvidenceType.VISIBLE_TEXT: frozenset({"visible_text", "source_text"}),
+    EvidenceType.VISUAL_OBSERVATION: frozenset({"visual_observation"}),
+    EvidenceType.PHOTO_IDENTITY: frozenset({"photo_identity"}),
+}
+
+
 def bind_requirement(requirement: EvidenceRequirement, facts: Sequence[Fact]) -> RequirementBinding:
     """单条 requirement 的绑定判定。"""
     if requirement.value_type is None:
@@ -699,6 +769,9 @@ def bind_requirement(requirement: EvidenceRequirement, facts: Sequence[Fact]) ->
         RequirementValueType.DESCRIPTION,
     }:
         typed = [fact for fact in typed if fact.fact_type in {"person_profile", "person_relationship"}]
+    allowed_fact_types = _EVIDENCE_FACT_TYPES.get(requirement.evidence_type)
+    if allowed_fact_types is not None:
+        typed = [fact for fact in typed if fact.fact_type in allowed_fact_types]
     if requirement.value_type is RequirementValueType.MEDIA_SET:
         if requirement.evidence_type is EvidenceType.DELIVERED_PHOTO:
             typed = [fact for fact in typed if fact.fact_type == "delivered_media_set"]

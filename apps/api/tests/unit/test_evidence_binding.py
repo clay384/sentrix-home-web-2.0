@@ -15,10 +15,11 @@ def requirement(
     value_type: RequirementValueType,
     *,
     scope: dict[str, str] | None = None,
+    evidence_type: EvidenceType = EvidenceType.STRUCTURED_FACT,
 ) -> EvidenceRequirement:
     return EvidenceRequirement(
         id="req_1",
-        evidence_type=EvidenceType.STRUCTURED_FACT,
+        evidence_type=evidence_type,
         description="需要证据",
         predicate=value_type.value,
         value_type=value_type,
@@ -156,3 +157,55 @@ def test_facts_from_state_projects_structured_and_preview_facts():
     assert any(fact.value_type is RequirementValueType.DESCRIPTION for fact in facts)
     structured = next(fact for fact in facts if fact.value_type is RequirementValueType.COUNT)
     assert structured.filters_not_applied == ("place",)
+
+
+def test_spoken_content_is_not_satisfied_by_a_visual_caption() -> None:
+    caption = Fact(
+        "object_description",
+        RequirementValueType.DESCRIPTION,
+        "画面里有人在海边说话",
+        provenance="call_1",
+    )
+    binding = bind_requirement(
+        requirement(
+            RequirementValueType.DESCRIPTION,
+            evidence_type=EvidenceType.SPOKEN_CONTENT,
+        ),
+        [caption],
+    )
+    assert binding.verdict is BindingVerdict.UNSUPPORTED
+
+
+def test_spoken_content_is_satisfied_only_by_transcript_segments() -> None:
+    transcript = Fact(
+        "read_transcript",
+        RequirementValueType.DESCRIPTION,
+        "妈妈说：明天去上海",
+        provenance="call_1",
+    )
+    binding = bind_requirement(
+        requirement(
+            RequirementValueType.DESCRIPTION,
+            evidence_type=EvidenceType.SPOKEN_CONTENT,
+        ),
+        [transcript],
+    )
+    assert binding.verdict is BindingVerdict.SATISFIES
+
+
+def test_recalled_person_does_not_satisfy_photo_identity() -> None:
+    recalled = Fact(
+        "object_person",
+        RequirementValueType.PERSON,
+        "明明",
+        scope={"person": "明明"},
+        provenance="call_1",
+    )
+    binding = bind_requirement(
+        requirement(
+            RequirementValueType.PERSON,
+            evidence_type=EvidenceType.PHOTO_IDENTITY,
+        ),
+        [recalled],
+    )
+    assert binding.verdict is BindingVerdict.UNSUPPORTED

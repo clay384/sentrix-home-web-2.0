@@ -60,10 +60,11 @@ def _object_schema(properties: Mapping[str, Any], required: Sequence[str]) -> Ma
 
 SEARCH_MEMORIES = ToolSpec(
     name="search_memories",
-    brief="检索图片记忆：事件或资产，可按内容、时间、地点、人物、文字类型筛选。",
+    brief="检索图片与视频记忆：原图/原视频、图片事件或视频组/场景，可按内容、时间、地点、人物、来源筛选。",
     description=(
-        "检索图片记忆。granularity=event 返回事件（标题、摘要、成员、人物、时间地点）；"
-        "granularity=asset 返回单张照片/关键帧及其观察字段。"
+        "检索统一的多模态记忆。granularity=event 返回事件（图片事件或视频原生组/场景："
+        "标题、摘要、成员、人物、时间地点、画面/OCR/转写命中）；granularity=asset 返回"
+        "原图、原视频或视频关键帧及其观察字段。"
         "query 是内容词或自然语言描述；纯结构化筛选时可以为空，但 query 与全部条件都空会被拒绝。"
         "filters.time 用自然语言（如 2023年7月、去年夏天），由后端按本回合的当前日期解释；"
         "time_range/start_date/end_date 接受 ISO 日期或区间，end 日期包含当天，不做月/年粗化；"
@@ -74,9 +75,12 @@ SEARCH_MEMORIES = ToolSpec(
         "match=exact 做指定字段的规范化字面子串匹配（事件不会改走语义向量）；未知字段/来源、"
         "semantic+字段隔离会明确 unsupported。condition_scope=same_asset 要求同一条资产/成员满足条件，"
         "event_members 允许同事件不同成员分别满足；same_segment 本轮不支持。"
-        "返回对象自带的是**有界预览**、命中依据、版本、来源与跨层引用；完整 OCR/正文/成员用 read_memory。objects[*].ref_token 是"
-        "不可歧义引用（result_set_id:handle）；裸 handle 只在本回合唯一时可用。事件成员保留"
-        "可直接 read/inspect/交付的 ref。候选池耗尽的 has_more=false 不证明全库没有其他内容；"
+        "返回对象自带命中依据、版本、来源与跨层引用；**图片对象是有界预览**（见返回 note），"
+        "视频原生对象（组/场景/原视频/关键帧）的正文完整返回，超出端点硬预算时显式提示按"
+        "read_memory 的 fields/relation 读取，不静默截断。完整 OCR/正文/成员/转写用 read_memory。"
+        "objects[*].ref_token 是不可歧义引用（result_set_id:handle）；裸 handle 只在本回合唯一时可用。"
+        "事件成员保留可直接 read/inspect/交付的 ref。视频组/场景引用不需要图片 document_id；"
+        "关键帧自带源视频与真实秒数。候选池耗尽的 has_more=false 不证明全库没有其他内容；"
         "精确总数用 query_memory_facts。"
     ),
     parameters=_object_schema(
@@ -89,15 +93,17 @@ SEARCH_MEMORIES = ToolSpec(
             },
             "modalities": {
                 "type": "array",
-                "items": {"type": "string"},
-                "description": "本轮只接入 image；显式请求其他模态会返回 unsupported。",
+                "items": {"type": "string", "enum": ["image", "video"]},
+                "description": "限定媒体模态：image（原图/图片事件）或 video（原视频/组/场景/关键帧）。省略按已接入模态执行。",
             },
             "content_sources": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
                     "限定真实来源类别：caption / short_caption / detail_caption / ocr / tags / "
-                    "entities / metadata / person_occurrence。未知来源会明确 unsupported。"
+                    "entities / metadata / person_occurrence；视频还支持 group_description / "
+                    "group_ocr / group_tags / group_entities / transcript / speech / video_caption / "
+                    "video_ocr。未知来源或 image-only 下的视频来源会明确 unsupported。"
                 ),
             },
             "match": {
@@ -130,7 +136,7 @@ SEARCH_MEMORIES = ToolSpec(
                     "media_types": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "媒体类型；本轮只有 image。",
+                        "description": "媒体类型：image 或 video。原视频是 video；关键帧物理上是 image，但来源属于 video。",
                     },
                     "fields": {
                         "type": "array",
@@ -181,15 +187,20 @@ SEARCH_MEMORIES = ToolSpec(
 
 READ_MEMORY = ToolSpec(
     name="read_memory",
-    brief="按引用读取事件或资产的完整字段，并可查看关联事件/成员资产。",
+    brief="按引用读取图片事件/原图、视频组/场景/原视频/关键帧的完整字段与关联对象。",
     description=(
-        "按检索返回的 handle 或对象 ID 读取完整内容。object_kind=event 返回 active 文档正文、"
-        "成员与人物投影；object_kind=asset 返回有效观察的描述/OCR/标签/实体、人物出现、时地与"
-        "关联事件引用。relation=self 只读自身，events 读资产关联事件，assets 读事件成员资产。"
-        "fields 可限定返回字段；limit/continuation 用于成员或关联对象较多的集合。"
-        "relation=assets 返回的成员 ref/object_id 可直接交给 inspect_asset 或 final 交付。"
+        "按检索返回的 handle 或对象 ID 读取完整内容。图片事件返回 active 文档正文、成员与人物投影；"
+        "原图返回有效观察的描述/OCR/标签/实体、人物出现、时地与关联事件引用。"
+        "视频原生对象按 native 权威读取：组/场景返回完整 caption/short_caption/OCR/tags/entities、"
+        "片段转写、片段与关键帧映射；原视频返回状态、audio_status、组/帧/转写；关键帧返回源视频、"
+        "真实秒数与所属组/场景。视频来源没有图片 document_id 是正常的，不用它判定失效。"
+        "relation=self 只读自身，events 读资产关联事件/组/场景，assets 读事件源视频与成员资产。"
+        "fields 可限定返回字段；limit/continuation 用于成员或关联对象较多的集合，续页令牌绑定 "
+        "scope/对象指纹/section，过期会明确 continuation_stale。"
+        "视频原生正文完整返回；单个对象超过端点硬预算时请用 fields 或 relation 按字段/章节读取，"
+        "不反复自动压缩。relation=assets 返回的成员 ref/object_id 可直接交给 inspect_asset 或 final 交付。"
         "发布快照过期时会返回 stale_reason 与仍有效的当前字段，旧摘要不作为当前事实。"
-        "search_memories 的 content 是有界预览；需要完整 OCR/正文/成员/关联时用 read_memory，不要拿预览当成全文。"
+        "search_memories 的图片 content 是有界预览；需要完整 OCR/正文/成员/关联时用 read_memory，不要拿预览当成全文。"
         "object_kind 可省略：给 handle 或 ID 时会按真实引用/前缀推断。"
     ),
     parameters=_object_schema(
@@ -222,9 +233,12 @@ READ_MEMORY = ToolSpec(
         # 旧 read_photo_text 已并入 read_memory：它原本就是 visible_text 的提供者。
         # 资产读取返回同一份权威 OCR；但只有真的返回了 OCR 才算（run_turn 里收紧）。
         EvidenceType.VISIBLE_TEXT,
+        # 视频原生读取会返回片段转写；同样只有真的返回了转写片段才算
+        # （run_turn 里收紧，画面 caption 不能冒充语音证据）。
+        EvidenceType.SPOKEN_CONTENT,
     ),
     required=(),
-    free_description="按引用读取事件/资产完整字段，或读取它们的关联事件与成员。",
+    free_description="按引用读取图片事件/原图或视频原生组/场景/原视频/关键帧的完整字段与关联对象。",
 )
 
 GET_PERSON_PROFILE = ToolSpec(
@@ -250,11 +264,15 @@ GET_PERSON_PROFILE = ToolSpec(
 
 QUERY_MEMORY_FACTS = ToolSpec(
     name="query_memory_facts",
-    brief="精确统计：数量/最早最晚/分组，返回单位、条件与缺失率。",
+    brief="精确统计原始素材数量/最早最晚/分组，返回单位、条件与覆盖限制。",
     description=(
-        "对权威表做精确统计，不经过相似度检索。subject 区分原始资产、事件记录、人物出现、"
-        "已确认姓名关联资产与处理状态；不同单位不能混答。"
-        "未确认候选不计入某人的确认照片；颜色/活动等不支持的条件会明确报告，不静默丢弃。"
+        "对权威表做精确统计，不经过相似度检索。subject=asset 只统计**原始素材**（原图/原视频），"
+        "视频关键帧、组、转写不算新素材；用 filters.media 或 group_by=media 把原图与原视频分开，"
+        "不同单位不能混答。subject=person_appearance 统计已命名人物的出现，"
+        "未确认候选不计入某人的确认照片；subject=processing 查处理状态。"
+        "颜色/活动等不支持的条件会明确报告，不静默丢弃。"
+        "事件/活动次数目前没有确切语义（组与场景可能互为别名），会明确拒绝，"
+        "不要用 search_memories 的候选数或 topK 代替总数。"
         "first/last 会说明是拍摄时间还是记载时间；时间精度不可比较或身份不完整时返回覆盖限制。"
         "search_memories 的候选数是候选池大小，不是相册总数。"
     ),
@@ -269,12 +287,10 @@ QUERY_MEMORY_FACTS = ToolSpec(
                 "type": "string",
                 "enum": [
                     "asset",
-                    "event_record",
                     "person_appearance",
-                    "person_confirmed_asset",
                     "processing",
                 ],
-                "description": "统计单位；人物出现与获准姓名关联资产分开。",
+                "description": "统计单位：原始素材、人物出现或处理状态。事件/活动次数本轮明确不支持。",
             },
             "group_by": {
                 "type": "string",
@@ -300,12 +316,15 @@ QUERY_MEMORY_FACTS = ToolSpec(
 
 INSPECT_ASSET = ToolSpec(
     name="inspect_asset",
-    brief="对已取得的单张资产按具体问题临时查看；不写回记忆、不确认姓名。",
+    brief="对已取得的单张图片或已有视频关键帧按具体问题临时查看；不抽新帧、不写回记忆。",
     description=(
-        "对已取得的资产（当前为图片）按具体问题临时查看。handle 用本回合结果集，object_id 可直指"
-        "已取得的资产；单图默认，长边上限 1280。这是一次显式查看：不自动分块、不自动多图、"
-        "不多轮放大。结果只记为本轮工具观察，不写回观察/实体/事件，也不确认姓名或触发重建。"
-        "search/read_memory 的 OCR/描述是已存字段，且 search 预览有截断；需要完整文字或看图确认细节时用 inspect_asset。"
+        "对已取得的单张图片或**已存在的视频关键帧**按具体问题临时查看。handle 用本回合结果集，"
+        "object_id 可直指已取得的资产；单图默认，长边上限 1280。这是一次显式查看：不自动分块、"
+        "不自动多图、不多轮放大。结果只记为本轮工具观察，不写回观察/实体/事件，也不确认姓名或触发重建。"
+        "对关键帧会额外返回源视频引用与真实秒数（source_start_sec/source_end_sec）。"
+        "若给的是原视频本身而不是已有关键帧，会返回读取入口而不默认取第一帧、不抽新帧、不把整片发给模型；"
+        "请先用 read_memory(relation=self/assets) 读取该视频的组/帧，再用已有帧的引用调用本工具。"
+        "search/read_memory 的 OCR/描述是已存字段，且图片 search 预览有截断；需要完整文字或看图确认细节时用 inspect_asset。"
         "question 可省略；省略时默认读取图中可见文字、菜单、招牌与关键细节，但必须给 handle 或 object_id。"
     ),
     parameters=_object_schema(
@@ -340,12 +359,14 @@ MAX_DELIVERED_PHOTOS = MAX_DELIVERED_OBJECTS
 
 FINAL_ANSWER = ToolSpec(
     name=FINAL_ANSWER_TOOL,
-    brief="给出最终回答并结束本轮；交付对象填 selected_object_handles。",
+    brief="给出最终回答并结束本轮；交付原图/原视频/事件/视频组或场景填 selected_object_handles。",
     description=(
-        "给出最终回答并结束本轮。answer 是给用户的话；要交付事件或图片，就在同一次调用里把"
-        "它们在本回合结果集中的 handle 填进 selected_object_handles。交付事件不自动等于交付"
-        "它的全部成员图片；题目要求图片时显式交付资产。search/read_memory 已返回的内容可以直接"
-        "引用，不需要额外工具轮。草稿不会先展示后撤回；最终稿才提交正文与交付。"
+        "给出最终回答并结束本轮。answer 是给用户的话；要交付对象，就在同一次调用里把它们在本回合"
+        "结果集中的 handle 填进 selected_object_handles。可交付原图、原视频、图片事件、视频原生组/场景"
+        "或已有关键帧；视频事件不以缺 document_id 被拒绝。原视频按 root 去重，引用仍保留具体命中的"
+        "组/片段。交付事件不自动等于交付它的全部成员图片；题目要求图片或原片时显式交付资产。"
+        "search/read_memory 已返回的内容可以直接引用，不需要额外工具轮。草稿不会先展示后撤回；"
+        "最终稿才提交正文与交付。"
     ),
     parameters=_object_schema(
         {

@@ -111,6 +111,9 @@ def build_base(filter: StructuredFilter, aliases: PlaceAliases) -> tuple[str, st
     if filter.scope_id is not None:
         clauses.append("a.scope_id = ?")
         params.append(filter.scope_id)
+    if filter.original_only:
+        # 视频关键帧/转码是派生资产，不能当新素材计数。
+        clauses.append("COALESCE(a.derived_kind, '') = ''")
     if filter.media_include:
         clauses.append(f"a.media_type IN ({', '.join('?' * len(filter.media_include))})")
         params.extend(filter.media_include)

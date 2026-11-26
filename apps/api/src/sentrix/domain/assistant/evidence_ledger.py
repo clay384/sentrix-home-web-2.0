@@ -21,11 +21,18 @@ from typing import Any
 class EvidenceType(StrEnum):
     """S3 用到的公共证据类型。
 
+    **枚举值保持稳定**：``photo_set`` / ``delivered_photo`` / ``photo_identity`` 是
+    轨迹、规划 schema 与历史测试引用的线上标识，改名会让旧记录与图片基线各说各话。
+    语义已扩展到统一多模态对象：``photo_set`` 指「取到一组候选记忆对象」，包括原图、
+    原视频、图片事件与视频原生组/场景；``delivered_photo`` 指「把原图或原视频交付给
+    用户」；``photo_identity`` 指「确认画面（图片或已有关键帧）中的人是谁」。这里不新增
+    另一套媒体词表，避免图片与视频各维护一份。
+
     1.0 的九类公共证据里，S3 只需要三类：
 
-    - ``photo_set``：取到了一组候选照片（``search_memories`` / ``get_result_page``）；
-    - ``delivered_photo``：把其中某几张标记为「要交付给用户」（``final_answer`` 的
-      ``selected_image_handles`` 字段）；
+    - ``photo_set``：取到了一组候选记忆对象（``search_memories``）；
+    - ``delivered_photo``：把其中原图/原视频标记为「要交付给用户」（``final_answer`` 的
+      ``selected_object_handles`` 字段）；
     - ``person_profile``：读到了已确认人物的档案（``get_person_profile``）。
 
     1.0 的一个真实缺口正好在 ``delivered_photo`` 这一格：``completion.py`` 有

@@ -50,12 +50,20 @@ from sentrix.domain.assistant.tools import (
     SOURCE_TEXT_PAGE_CHARS,
 )
 from sentrix.domain.identity.ports import FaceRepository, PersonCropRenderer
+from sentrix.domain.media.memory_refs import (
+    IMAGE_ASSET,
+    VIDEO_ASSET,
+    VIDEO_GROUP,
+    VIDEO_KEYFRAME,
+    VIDEO_SCENE,
+)
 from sentrix.domain.media.models import Asset, MediaType
 from sentrix.domain.media.ports import (
     AssetRepository,
     ObservationRepository,
     PhotoInspector,
 )
+from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.memories.ports import EventRepository
 from sentrix.domain.places.ports import AssetPlaceRepository
 from sentrix.domain.retrieval.fact_query import FactRejection
@@ -301,7 +309,7 @@ class AssistantToolbox:
                         "result_set_id": "",
                         "delivered": 0,
                         "rejected": [],
-                        "note": "这一轮没有要展示给用户的照片。",
+                        "note": "这一轮没有要展示给用户的素材。",
                     },
                 )
             return _failure("unknown_result_set", "结果集不存在。请先调用 search_memories。")
@@ -321,7 +329,7 @@ class AssistantToolbox:
                     "result_set_id": result_set.id,
                     "delivered": 0,
                     "rejected": [],
-                    "note": "这一轮没有要展示给用户的照片。",
+                    "note": "这一轮没有要展示给用户的素材。",
                 },
             )
 
@@ -361,8 +369,27 @@ class AssistantToolbox:
                 rejected.append(handle)
                 continue
             if entry.is_event:
-                # 事件交付指向已有详情；不伪造 asset_id/文件名。过期引用不静默换来源。
-                if entry.stale or not entry.document_id:
+                # 事件交付指向已有详情；视频组/场景没有图片 document_id，不能因此判坏。
+                if entry.stale:
+                    rejected.append(handle)
+                    continue
+                if entry.source_kind in {VIDEO_GROUP, VIDEO_SCENE}:
+                    attachments.append(
+                        Attachment(
+                            handle=handle,
+                            object_kind="event",
+                            event_id=entry.object_id,
+                            title=(
+                                self._reads.label(entry, scope_id=scope_id)
+                                if self._reads is not None
+                                else ""
+                            ),
+                            source_kind=entry.source_kind,
+                            root_asset_id=entry.root_asset_id,
+                        )
+                    )
+                    continue
+                if not entry.document_id:
                     rejected.append(handle)
                     continue
                 attachments.append(
@@ -377,6 +404,8 @@ class AssistantToolbox:
                             if self._reads is not None
                             else ""
                         ),
+                        source_kind=entry.source_kind,
+                        root_asset_id=entry.root_asset_id,
                     )
                 )
                 continue
@@ -394,14 +423,15 @@ class AssistantToolbox:
                 rejected.append(handle)
                 continue
             attachments.append(
-                Attachment(
-                    handle=handle,
-                    asset_id=asset_id,
-                    file_name=asset.file_name,
-                    media_type=asset.media_type.value,
+                self._asset_attachment(
+                    handle,
+                    asset,
+                    source_kind=entry.source_kind,
+                    root_asset_id=entry.root_asset_id,
                 )
             )
 
+        attachments = self._dedupe_video_roots(attachments)
         if not attachments:
             return _failure(
                 "bad_handle",
@@ -421,10 +451,25 @@ class AssistantToolbox:
                 # 还是视频」在模型这一侧无从判断——而它正是「交付了视频抽帧、同时说
                 # 没找到视频」那个矛盾的来源。
                 "media_types": sorted({item.media_type for item in attachments if item.media_type}),
-                "note": "这些素材已经展示给用户了。",
+                "source_kinds": sorted({item.source_kind for item in attachments if item.source_kind}),
+                "note": "这些素材已经展示给用户了；原视频按 root 去重，引用仍保留具体命中组/片段。",
             },
             attachments=tuple(attachments),
         )
+
+    @staticmethod
+    def _dedupe_video_roots(items: Sequence[Attachment]) -> list[Attachment]:
+        """原视频按 root 去重；事件/关键帧引用仍各自保留具体命中。"""
+        seen_roots: set[str] = set()
+        result: list[Attachment] = []
+        for item in items:
+            if item.media_type == MediaType.VIDEO.value:
+                root = item.root_asset_id or item.asset_id
+                if root in seen_roots:
+                    continue
+                seen_roots.add(root)
+            result.append(item)
+        return result
 
     def cite_objects(
         self,
@@ -476,7 +521,24 @@ class AssistantToolbox:
     def _attachment_for_ref(
         self, ref, handle: str, *, scope_id: str
     ) -> Attachment | None:
+        source_kind = ref.resolved_source_kind
         if ref.is_event:
+            # 视频组/场景是原生事件，没有图片 document_id；不因缺它判坏。
+            if source_kind in {VIDEO_GROUP, VIDEO_SCENE}:
+                if ref.stale:
+                    return None
+                return Attachment(
+                    handle=handle,
+                    object_kind="event",
+                    event_id=ref.object_id,
+                    title=(
+                        self._reads.label_ref(ref, scope_id=scope_id)
+                        if self._reads is not None
+                        else ""
+                    ),
+                    source_kind=source_kind,
+                    root_asset_id=ref.root_asset_id,
+                )
             if ref.stale or not ref.document_id:
                 return None
             return Attachment(
@@ -490,15 +552,55 @@ class AssistantToolbox:
                     if self._reads is not None
                     else ""
                 ),
+                source_kind=source_kind,
+                root_asset_id=ref.root_asset_id,
             )
         asset = self._assets.get(ref.object_id)
         if asset is None or asset.scope_id != scope_id or asset.media_type is MediaType.TEXT:
             return None
+        return self._asset_attachment(
+            handle,
+            asset,
+            source_kind=source_kind,
+            root_asset_id=ref.root_asset_id,
+        )
+
+    @staticmethod
+    def _asset_source_kind(asset: Asset, declared: str = "") -> str:
+        if declared:
+            return declared
+        if asset.parent_asset_id and asset.derived_kind == KEYFRAME_DERIVED_KIND:
+            return VIDEO_KEYFRAME
+        if asset.media_type is MediaType.VIDEO:
+            return VIDEO_ASSET
+        return IMAGE_ASSET
+
+    def _asset_attachment(
+        self,
+        handle: str,
+        asset: Asset,
+        *,
+        source_kind: str = "",
+        root_asset_id: str = "",
+    ) -> Attachment:
+        """资产 → 可打开附件。视频关键帧保留源视频与真实秒数，不伪装成普通原图。"""
+        kind = self._asset_source_kind(asset, source_kind)
+        start = end = None
+        root = root_asset_id
+        if kind == VIDEO_KEYFRAME:
+            start = end = asset.source_timestamp_sec
+            root = root or asset.parent_asset_id or ""
+        elif kind == VIDEO_ASSET:
+            root = root or asset.id
         return Attachment(
             handle=handle,
             asset_id=asset.id,
             file_name=asset.file_name,
             media_type=asset.media_type.value,
+            source_kind=kind,
+            root_asset_id=root,
+            source_start_sec=start,
+            source_end_sec=end,
         )
 
     # ---- query_photo_people -------------------------------------------------
@@ -685,9 +787,15 @@ class DeliveredPhotos:
     items: tuple[Attachment, ...] = field(default_factory=tuple)
 
     def merge(self, attachments: Sequence[Attachment]) -> DeliveredPhotos:
-        seen = {item.asset_id for item in self.items}
+        def key(item: Attachment) -> tuple[str, str]:
+            # 事件没有 asset_id；按 object_kind+event_id 去重，否则第二个事件会被空串吞掉。
+            if item.object_kind == "event":
+                return ("event", item.event_id)
+            return ("asset", item.asset_id)
+
+        seen = {key(item) for item in self.items}
         return DeliveredPhotos(
-            items=self.items + tuple(item for item in attachments if item.asset_id not in seen)
+            items=self.items + tuple(item for item in attachments if key(item) not in seen)
         )
 
     @property

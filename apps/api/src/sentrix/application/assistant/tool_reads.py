@@ -3,7 +3,9 @@
 约束：
 - search 只返回真实对象；事件成员保留真实资产/观察引用，不删掉又不补替代引用。
 - read 只按引用读，不重做语义检索；展开出来的成员可直接交给 inspect/final。
-- inspect 是显式临时查看：单图、只记本轮、不写回长期记忆、不确认姓名。
+- 图片 search 预览沿用既定精简口径；视频原生内容完整返回或显式分页，不静默截断。
+- inspect 是显式临时查看：单图或已有关键帧、只记本轮、不写回长期记忆、不确认姓名、
+  不抽新帧、不把原视频整片发给模型。
 - 引用解析只认本回合注册的结果集/引用；不再跨回合猜最近 5 个 scope 结果集。
 """
 
@@ -21,9 +23,18 @@ from sentrix.application.memories.read_memory_view import ReadMemoryViews
 from sentrix.application.retrieval.search_memories import SearchMemories
 from sentrix.domain.assistant.ports import ResultSetRepository
 from sentrix.domain.assistant.result_set import ResultSet, ResultSetEntry
-from sentrix.domain.media.memory_refs import MemoryObjectRef, ObjectKind, fingerprint
+from sentrix.domain.media.memory_refs import (
+    VIDEO_GROUP,
+    VIDEO_KEYFRAME,
+    VIDEO_SCENE,
+    VIDEO_SOURCE_KINDS,
+    MemoryObjectRef,
+    ObjectKind,
+    fingerprint,
+)
 from sentrix.domain.media.models import MediaType
 from sentrix.domain.media.ports import AssetRepository, ObservationRepository, PhotoInspector
+from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.retrieval.memory_search import (
     ConditionScope,
     MatchMode,
@@ -341,6 +352,12 @@ class MemoryReadTools:
                 authority_fingerprint=hit.ref.authority_fingerprint,
                 stale=hit.ref.stale,
                 stale_reason=hit.ref.stale_reason,
+                # 原生来源与定位必须随结果集持久化，否则交付/续读/重启后会把视频组
+                # 当成图片事件或丢掉源视频秒数。
+                source_kind=hit.ref.resolved_source_kind,
+                root_asset_id=hit.ref.root_asset_id,
+                native_locator=dict(hit.ref.native_locator),
+                read_fingerprint=hit.ref.read_fingerprint,
             )
             entries.append(entry)
             self._register(handle, hit.ref, result_set_id=None)
@@ -390,6 +407,11 @@ class MemoryReadTools:
 
     @classmethod
     def _preview_content(cls, hit: SearchHit) -> Mapping[str, object]:
+        # **图片的预精简口径保持不变**（用户在实测后选定）：event 4 条/300 字、
+        # asset 12 条/1600 字、总预览 32k。视频原生内容不走这条路径——它要么完整
+        # 返回，要么显式提示按字段/章节读取，不静默截断。
+        if hit.ref.resolved_source_kind in VIDEO_SOURCE_KINDS:
+            return cls._video_content(hit)
         is_event = hit.ref.is_event
         text_limit = cls._EVENT_PREVIEW_TEXT if is_event else cls._ASSET_PREVIEW_TEXT
         list_limit = cls._EVENT_PREVIEW_LIST if is_event else cls._ASSET_PREVIEW_LIST
@@ -432,12 +454,40 @@ class MemoryReadTools:
         content["preview"] = True
         return content
 
+    #: 视频原生对象在单条预览里的硬预算。超过时**显式**给出读取入口，而不是截断正文。
+    _VIDEO_OBJECT_HARD_CHARS = 60000
+
+    @classmethod
+    def _video_content(cls, hit: SearchHit) -> Mapping[str, object]:
+        """视频原生对象：正文完整返回；超端点硬预算时显式要求按字段/章节读取。"""
+        content = dict(hit.content)
+        content["source_kind"] = hit.ref.resolved_source_kind
+        content["preview"] = False
+        content["content_complete"] = True
+        if len(json.dumps(content, ensure_ascii=False, default=str)) <= cls._VIDEO_OBJECT_HARD_CHARS:
+            return content
+        return {
+            "source_kind": hit.ref.resolved_source_kind,
+            "preview": False,
+            "content_complete": False,
+            "content_omitted": True,
+            "reason": "video_object_exceeds_endpoint_budget",
+            "read_with": "read_memory",
+            "read_note": (
+                "这是视频原生对象，正文超过单次端点预算。请用 read_memory 按 relation/fields "
+                "读取具体章节（组/场景/原文/转写）；不会自动截断或反复压缩。"
+            ),
+        }
+
     _PREVIEW_TOTAL_CHARS = 32000
 
     @classmethod
     def _cap_total_preview(cls, objects: list[dict[str, object]]) -> list[dict[str, object]]:
         total = 0
         for obj in objects:
+            # 视频原生对象不参与图片预览的总量缩水：它已经按单条硬预算显式处理。
+            if str(obj.get("source_kind") or "") in VIDEO_SOURCE_KINDS:
+                continue
             size = len(json.dumps(obj, ensure_ascii=False))
             if total and total + size > cls._PREVIEW_TOTAL_CHARS:
                 content = obj.get("content")
@@ -472,6 +522,8 @@ class MemoryReadTools:
                     "ref_token": f"{result_set.id}:{entry.handle}",
                     "object_kind": entry.object_kind,
                     "object_id": entry.object_id,
+                    "source_kind": entry.source_kind,
+                    "root_asset_id": entry.root_asset_id,
                     "stale": entry.stale,
                     "stale_reason": entry.stale_reason,
                     "score": round(float(hit.score), 6),
@@ -489,8 +541,10 @@ class MemoryReadTools:
             "channels": [self._channel_payload(item) for item in result.channels],
             "coverage": dict(result.coverage),
             "note": (
-                "这是有界预览：event 的 members/content_items 最多 4 条、单条 300 字；"
+                "图片对象是有界预览：event 的 members/content_items 最多 4 条、单条 300 字；"
                 "asset 的 OCR/正文也有截断。完整 OCR/正文/成员/关联用 read_memory；看图细节用 inspect_asset。"
+                "视频原生对象（组/场景/原视频/关键帧）正文完整返回，content_complete=false 时"
+                "请用 read_memory 按 relation/fields 读取，不静默截断。"
                 "交付/inspect/read 使用 ref_token 以避免跨结果集同名句柄歧义；"
                 "事件对象的 content.members[*].ref 可直接用于 read/inspect/final。"
                 "事件成员不等同于已交付图片。"
@@ -518,15 +572,29 @@ class MemoryReadTools:
             "observation_id": hit.ref.observation_id,
             "observation_revision": hit.ref.observation_revision,
             "view_version": hit.ref.view_version,
+            "source_kind": hit.ref.resolved_source_kind,
+            "root_asset_id": hit.ref.root_asset_id,
+            "native_locator": dict(hit.ref.native_locator),
+            "read_fingerprint": hit.ref.read_fingerprint,
         }
 
     def label(self, entry: ResultSetEntry, *, scope_id: str) -> str:
         """交付时的稳定标题：事件用当前标题，资产用文件名。"""
         if entry.is_event:
-            view = self._views.event(entry.object_id, scope_id=scope_id)
-            return view.title if view is not None else ""
+            return self._event_label(entry.object_id, entry.source_kind, scope_id=scope_id)
         asset = self._assets.get(entry.asset_id)
         return asset.file_name if asset is not None else ""
+
+    def _event_label(self, object_id: str, source_kind: str, *, scope_id: str) -> str:
+        """按真实来源取标题；视频组/场景没有图片文档身份。"""
+        if source_kind == VIDEO_GROUP:
+            view = self._views.video_group(object_id, scope_id=scope_id)
+            return (view.short_caption or view.caption) if view is not None else ""
+        if source_kind == VIDEO_SCENE:
+            view = self._views.video_scene(object_id, scope_id=scope_id)
+            return view.title if view is not None else ""
+        view = self._views.event(object_id, scope_id=scope_id)
+        return view.title if view is not None else ""
 
     # ---- 引用解析 ---------------------------------------------------------
 
@@ -549,8 +617,9 @@ class MemoryReadTools:
 
     def label_ref(self, ref: MemoryObjectRef, *, scope_id: str) -> str:
         if ref.is_event:
-            view = self._views.event(ref.object_id, scope_id=scope_id)
-            return view.title if view is not None else ""
+            return self._event_label(
+                ref.object_id, ref.resolved_source_kind, scope_id=scope_id
+            )
         asset = self._assets.get(ref.object_id)
         return asset.file_name if asset is not None else ""
 
@@ -593,6 +662,10 @@ class MemoryReadTools:
                 authority_fingerprint=entry.authority_fingerprint,
                 stale=entry.stale,
                 stale_reason=entry.stale_reason,
+                source_kind=entry.source_kind,
+                root_asset_id=entry.root_asset_id,
+                native_locator=dict(entry.native_locator),
+                read_fingerprint=entry.read_fingerprint,
             )
         except ValueError:
             # 历史结果集可能没有文档身份也没有 stale 原因；不能造一个非法引用。
@@ -794,8 +867,34 @@ class MemoryReadTools:
         asset = self._assets.get(object_id)
         if asset is None or asset.scope_id != scope_id:
             return failure("asset_missing_or_cross_scope", "资产不存在或不在当前范围。")
+        if asset.media_type is MediaType.VIDEO:
+            # 原视频不是已选帧：不默认第一帧、不抽帧、不把整片发给模型。
+            root_ref = {
+                "object_kind": "asset",
+                "object_id": asset.id,
+                "source_kind": "video_asset",
+                "root_asset_id": asset.id,
+            }
+            return ToolOutcome(
+                observation={
+                    "failure_reason": "video_requires_frame",
+                    "asset_id": asset.id,
+                    "root_ref": root_ref,
+                    "read_entry": {"tool": "read_memory", "object_kind": "asset", "relation": "self"},
+                },
+                model_visible={
+                    "error": "video_requires_frame",
+                    "message": (
+                        "这是原视频，不是已有关键帧；不会自动抽帧或把整片发给模型。"
+                        "请先 read_memory(object_kind=asset, relation=self) 读取该视频的组/帧，"
+                        "再用已有帧的引用调用 inspect_asset。"
+                    ),
+                    "root_ref": root_ref,
+                },
+                failure_reason="video_requires_frame",
+            )
         if asset.media_type is not MediaType.IMAGE:
-            return failure("unsupported_media", "本轮临时查看只支持图片。")
+            return failure("unsupported_media", "本轮临时查看只支持图片或已有视频关键帧。")
         parsed = self._inspector.inspect(asset.path, question)
         if not parsed:
             return failure(
@@ -805,27 +904,54 @@ class MemoryReadTools:
         observation = self._observations.list_by_asset(asset.id)
         effective = [item for item in observation if item.active_build_id] or observation
         selected = effective[0] if effective else None
-        return ToolOutcome(
-            observation={
-                "asset_id": asset.id,
-                "content_sha256": asset.content_sha256,
-                "observation_revision": selected.revision if selected is not None else 0,
-                "question": question,
-                "result": dict(parsed),
-                "model_source": "photo_inspector",
+        is_frame = bool(asset.parent_asset_id and asset.derived_kind == KEYFRAME_DERIVED_KIND)
+        frame_source: dict[str, object] | None = None
+        if is_frame:
+            parent = self._assets.get(asset.parent_asset_id or "")
+            frame_source = {
+                "object_kind": "asset",
+                "object_id": asset.parent_asset_id,
+                "source_kind": "video_asset",
+                "root_asset_id": asset.parent_asset_id,
+                "file_name": parent.file_name if parent is not None else "",
+                "captured_at": parent.captured_at.isoformat() if parent and parent.captured_at else "",
+                "source_start_sec": asset.source_timestamp_sec,
+                "source_end_sec": asset.source_timestamp_sec,
+            }
+        observation_payload: dict[str, object] = {
+            "asset_id": asset.id,
+            "content_sha256": asset.content_sha256,
+            "observation_revision": selected.revision if selected is not None else 0,
+            "question": question,
+            "result": dict(parsed),
+            "model_source": "photo_inspector",
+        }
+        visible: dict[str, object] = {
+            "asset_ref": {
+                "token": asset.id,
+                "object_kind": "asset",
+                "object_id": asset.id,
             },
-            model_visible={
-                "asset_ref": {
-                    "token": asset.id,
-                    "object_kind": "asset",
-                    "object_id": asset.id,
-                },
-                "asset_handle": handle,
-                "question": question,
-                "result": dict(parsed),
-                "note": "这是按问题做的临时查看，未写回长期记忆，也不确认任何人物身份。",
-            },
-        )
+            "asset_handle": handle,
+            "question": question,
+            "result": dict(parsed),
+            "note": "这是按问题做的临时查看，未写回长期记忆，也不确认任何人物身份。",
+        }
+        if is_frame:
+            observation_payload.update(
+                source_kind=VIDEO_KEYFRAME,
+                root_asset_id=asset.parent_asset_id,
+                source_start_sec=asset.source_timestamp_sec,
+                source_end_sec=asset.source_timestamp_sec,
+            )
+            visible["source_kind"] = VIDEO_KEYFRAME
+            visible["root_asset_id"] = asset.parent_asset_id
+            visible["source_video"] = frame_source
+            visible["note"] = (
+                "这是对已有视频关键帧的临时查看；不会抽取新帧。"
+                "source_video 给出源视频与真实秒数；未写回长期记忆，也不确认任何人物身份。"
+            )
+        return ToolOutcome(observation=observation_payload, model_visible=visible)
     @staticmethod
     def _not_an_asset(ref: MemoryObjectRef) -> ToolOutcome:
         return ToolOutcome(
@@ -837,8 +963,9 @@ class MemoryReadTools:
             model_visible={
                 "error": "not_an_asset",
                 "message": (
-                    "inspect_asset 只接受资产。要看这个事件的成员图，请先 read_memory "
-                    "object_kind=event relation=assets，再用返回的成员 ref/object_id 调用 inspect_asset。"
+                    "inspect_asset 只接受资产（图片或已有视频关键帧）。要看这个事件/视频组的成员，"
+                    "请先 read_memory object_kind=event relation=assets，再用返回的成员 ref/object_id "
+                    "调用 inspect_asset；原视频本身不会自动抽帧。"
                 ),
                 "event_ref": ref.as_dict(),
             },

@@ -220,6 +220,14 @@ class Attachment:
     source_id: str = ""
     title: str = ""
     source_timestamp: str = ""
+    #: 原生来源与根素材。图片事件/原图、视频组/场景/原视频/关键帧共用这组字段；
+    #: 视频组/场景没有图片 document_id，不因缺它判坏。
+    source_kind: str = ""
+    root_asset_id: str = ""
+    #: 视频原生秒数。**不要复用文本 ``offset``/``end_offset`` 假装秒数**：
+    #: 那两个字段是文本资料的字符偏移。
+    source_start_sec: float | None = None
+    source_end_sec: float | None = None
     offset: int = 0
     end_offset: int = 0
     excerpt: str = ""

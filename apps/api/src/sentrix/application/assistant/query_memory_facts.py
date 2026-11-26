@@ -76,7 +76,10 @@ class FactAnswer:
         return {
             "complete": True,
             "scope": "current_album",
+            # 只数原始素材（原图/原视频）；关键帧/组/转写不算新素材。
             "asset_kind": "original_only",
+            "derived_assets_excluded": True,
+            "unit_detail": self.unit,
             "identity_scope": (
                 "named_face_entity" if self.subject is FactSubject.PERSON_APPEARANCE else None
             ),

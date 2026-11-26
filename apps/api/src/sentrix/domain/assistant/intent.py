@@ -39,6 +39,10 @@ from sentrix.domain.assistant.evidence_ledger import (
     EvidenceType,
     RequirementValueType,
 )
+from sentrix.domain.retrieval.memory_search import (
+    CONTENT_SOURCE_FIELDS,
+    SUPPORTED_MODALITIES,
+)
 
 # **一处对 1.0 与对 2.0 自己的双重偏离（2026-10-10 回退）。**
 #
@@ -106,11 +110,16 @@ person 只填所问事实的主体或要求出镜的人，保留原姓名或别�
 任何字段都禁止输出 <...> 占位符；scope 里禁止写“未知”“unknown”“n/a”。
 
 另外在 declaration.initial_search 里给出**可空的首搜**（与正式检索同义）：
-- 需要先找照片/事件时填 query（用户问题里的实词）与 granularity；不需要首搜时 query 填空串。
-- 首搜目标是**具体照片、图中文字、菜单/招牌、某张图的细节或物体**时，granularity=asset；问**一段经历/事件**的时间、地点、成员或整体时用 event。
+- 需要先找照片/视频/事件时填 query（用户问题里的实词）与 granularity；不需要首搜时 query 填空串。
+- 首搜目标是**具体原图、原视频、关键帧、图中文字、某个画面细节或物体**时，granularity=asset；
+  问**一段经历/图片事件/视频组或场景**的时间、地点、成员或整体时用 event。
+- 可选 modalities 限定 image / video；可选 content_sources 限定真实来源：
+  caption / ocr / tags / entities 等图片来源，视频还可用 group_description / group_ocr /
+  transcript / speech / video_caption 等。省略表示按已接入模态与来源执行。
 - query 用简体中文实词（人名、地名等专名可保留原文）；记忆描述是中文，英文查询会失配。
 - 首搜参数无效不会丢掉已声明的需求，主 Agent 会自行修正；不要把“打算检索”写成一条证据需求。
 - 首搜只执行一次；之后主 Agent 仍可补查、改词或换粒度。
+- 首搜是检索动作，不是必须完成的证据；不要把它的每个步骤拆成多条 requirement。
 
 只声明回答问题所必需的最小证据集合，不要把检索步骤本身当成答案证据。规则：
 - goal 用简体中文并保留完整语义（英文 goal 会让检索与中文描述失配）。
@@ -130,13 +139,15 @@ person 只填所问事实的主体或要求出镜的人，保留原姓名或别�
 
 _PHOTO_SOURCE_RULE = (
     "- 关于相册的真问题通常声明 photo_set + delivered_photo（成对、不计额度）。\n"
+    "  这两个标识现在指“记忆对象集合/原素材交付”，同时覆盖原图、原视频、图片事件与"
+    "视频原生组/场景；视频题不要另造证据类型。\n"
     "  与相册无关的闲聊或写作不声明；仅问人物档案或相册统计时单独声明对应证据。\n"
-    "  需要依据照片回答场景、事件或人物活动时仍声明照片需求。"
+    "  需要依据照片或视频回答场景、事件或人物活动时仍声明媒体需求。"
 )
 _MIXED_SOURCE_RULE = (
     "- 当前范围含文本资料。邮件或文档中的内容用 source_text，保留原文的名字、编号和检索词。\n"
-    "  以照片作答时声明 photo_set 和 delivered_photo。纯文本问题无需这两项。\n"
-    "  同时需要正文与图像时，分别声明对应证据。"
+    "  以图片或视频作答时声明 photo_set 和 delivered_photo。纯文本问题无需这两项。\n"
+    "  同时需要正文与媒体时，分别声明对应证据。"
 )
 
 # 1.0 ``goal_planner.py:85-103`` 的 ``_TYPE_MAP``：小模型常写的近义词 → 注册表里的类型。
@@ -147,9 +158,14 @@ _TYPE_ALIASES: Mapping[str, str] = {
     "photo": EvidenceType.PHOTO_SET.value,
     "image": EvidenceType.PHOTO_SET.value,
     "video": EvidenceType.PHOTO_SET.value,
+    "video_set": EvidenceType.PHOTO_SET.value,
+    "video_group": EvidenceType.PHOTO_SET.value,
+    "video_scene": EvidenceType.PHOTO_SET.value,
+    "video_keyframe": EvidenceType.PHOTO_SET.value,
     "asset": EvidenceType.PHOTO_SET.value,
     "photo_set": EvidenceType.PHOTO_SET.value,
     "memory_asset": EvidenceType.PHOTO_SET.value,
+    "media_set": EvidenceType.PHOTO_SET.value,
     "delivery": EvidenceType.DELIVERED_PHOTO.value,
     "deliver": EvidenceType.DELIVERED_PHOTO.value,
     "delivered": EvidenceType.DELIVERED_PHOTO.value,
@@ -301,6 +317,19 @@ def planner_response_format(*, has_source_text: bool = False) -> dict[str, Any]:
                                     "query": string,
                                     "granularity": {"type": "string", "enum": ["event", "asset"]},
                                     "limit": {"type": "integer"},
+                                    # 可空能力声明：模型能表达模态与真实来源，但不必填。
+                                    "modalities": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "enum": sorted(SUPPORTED_MODALITIES),
+                                        },
+                                    },
+                                    "content_sources": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "match": {"type": "string", "enum": ["semantic", "exact"]},
                                 },
                                 "required": ["query", "granularity", "limit"],
                                 "additionalProperties": False,
@@ -593,11 +622,27 @@ def parse_declaration(
     return tuple(requirements), ""
 
 
+def _initial_search_list(value: object, *, name: str) -> tuple[str, ...]:
+    """首搜的模态/来源列表。单值字符串也接受；认不出的值由调用方判非法。"""
+    if value is None or value == "":
+        return ()
+    if isinstance(value, str):
+        return (value.strip(),) if value.strip() else ()
+    if isinstance(value, (list, tuple)):
+        if any(not isinstance(item, (str, int, float)) for item in value):
+            raise ValueError(f"{name} 必须是字符串数组")
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    raise ValueError(f"{name} 必须是字符串或字符串数组")
+
+
 def parse_initial_search(raw: str) -> tuple[dict[str, Any] | None, str]:
     """从规划原文里取 ``initial_search``。
 
     与需求解析分开校验：规划有效但首搜参数无效时，保留需求，把参数问题交主 Agent 修正。
     返回 ``(原始参数字典或 None, 错误码)``；查询为空表示“不首搜”。
+
+    首搜直接使用 P4 的 ``search_memories`` 契约，因此模态/来源/匹配方式在这里先按同一张
+    白名单校验；省略时保持旧行为（图片默认 limit=20），不额外塞默认模态。
     """
     try:
         payload = json.loads(raw)
@@ -618,21 +663,44 @@ def parse_initial_search(raw: str) -> tuple[dict[str, Any] | None, str]:
     if granularity not in {"event", "asset"}:
         return None, "invalid_initial_search_granularity"
     try:
+        modalities = _initial_search_list(value.get("modalities"), name="modalities")
+        content_sources = _initial_search_list(
+            value.get("content_sources"), name="content_sources"
+        )
+    except ValueError:
+        return None, "invalid_initial_search"
+    if any(item not in SUPPORTED_MODALITIES for item in modalities):
+        return None, "invalid_initial_search_modalities"
+    if any(item not in CONTENT_SOURCE_FIELDS for item in content_sources):
+        return None, "invalid_initial_search_sources"
+    match = str(value.get("match") or "").strip().lower()
+    if match and match not in {"semantic", "exact"}:
+        return None, "invalid_initial_search_match"
+    try:
         limit = int(value.get("limit") or 20)
     except (TypeError, ValueError):
         limit = 20
-    return {
+    result: dict[str, Any] = {
         "query": query,
         "granularity": granularity,
         "limit": min(100, max(1, limit)),
-    }, ""
+    }
+    # 只在模型真的声明时才带可选键：旧调用（只有 query/granularity/limit）的
+    # 输出形状保持不变，主 Agent 仍按 P4 的默认值执行。
+    if modalities:
+        result["modalities"] = list(modalities)
+    if content_sources:
+        result["content_sources"] = list(content_sources)
+    if match:
+        result["match"] = match
+    return result, ""
 
 
 def requirements_of(goal_type: EvidenceType) -> EvidenceRequirement:
     """按类型造一条需求——给「规划失败但必须给出一条」的收尾用。"""
     descriptions = {
-        EvidenceType.PHOTO_SET: "从相册里取到与问题相关的照片。",
-        EvidenceType.DELIVERED_PHOTO: "把要展示的照片交接给用户，让它们真的能打开。",
+        EvidenceType.PHOTO_SET: "从记忆里取到与问题相关的原图、原视频或事件/视频组。",
+        EvidenceType.DELIVERED_PHOTO: "把要展示的原图/原视频交接给用户，让它们真的能打开。",
         EvidenceType.PERSON_PROFILE: "读取这位已确认人物的家庭角色。",
     }
     return EvidenceRequirement(
