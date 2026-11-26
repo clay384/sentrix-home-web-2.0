@@ -1,0 +1,134 @@
+{
+  "schema_version": "video-agent-eval-v1",
+  "scope_id": "atm-full-doubao-20261124",
+  "source": {
+    "repository": "/home/asus/Github/sentrix-multimodal-v3",
+    "image_data": "/home/asus/benchmarks/sentrix-atm-memory-20261124/doubao-full/data",
+    "album_dir": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media",
+    "expected_images": 3759,
+    "expected_videos": 533
+  },
+  "candidate": {
+    "api_url": "http://127.0.0.1:8295",
+    "data_dir": "/home/asus/Github/sentrix-multimodal-v3/runtime/data",
+    "photobench_api_url": "http://127.0.0.1:8775/api/v1",
+    "dataset_root": "/home/asus/benchmarks/sentrix-atm-video-20261126/datasets",
+    "video_import_dir": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media/videos"
+  },
+  "qa": {
+    "album_id": "atm-bench-media",
+    "full_set": "atm-media-main-631q",
+    "image_set": "atm-media-main-581q",
+    "video_set": "atm-media-video-50q-v1",
+    "full_path": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media/qa/atm-media-main-631q.jsonl",
+    "image_path": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media/qa/atm-media-main-581q.jsonl",
+    "video_path": "/home/asus/benchmarks/sentrix-atm-video-20261126/datasets/atm-bench-media/qa/atm-media-video-50q-v1.jsonl",
+    "legacy_50_path": "/home/asus/Github/sentrix-home-web2.0/apps/photobench/datasets/atm-bench-media/qa/atm-media-main-50q.jsonl",
+    "expected": {
+      "full": 631,
+      "image": 581,
+      "video": 50
+    },
+    "full_sha256": "0a023bb8be729d5c212186d309f12472a0e65be24fb803556aaaaf1625359e78"
+  },
+  "build": {
+    "pilot_size": 12,
+    "manual_review_size": 40,
+    "video_concurrency": 1,
+    "seed": 20261126,
+    "probe_videos": true,
+    "register_timeout_s": 7200,
+    "process_timeout_s": 86400,
+    "receipt_timeout_s": 60,
+    "receipt_poll_seconds": 2,
+    "finalize_scope": "affected-videos-only",
+    "finalize_allow_scope_projections": false
+  },
+  "evaluation": {
+    "scoring_profiles": [
+      "atm_qs_v1"
+    ],
+    "atm_input_version": "native_v2",
+    "use_gt_images": false,
+    "use_gt_metadata": false,
+    "bootstrap": 10000,
+    "cluster_key": "source_qa_id",
+    "image_non_inferiority_margin": -0.02,
+    "qa_concurrency": 1,
+    "baseline_runs": [
+      {
+        "role": "image",
+        "qa_set": "atm-media-main-581q",
+        "run_dir": null
+      },
+      {
+        "role": "video",
+        "qa_set": "atm-media-video-50q-v1",
+        "run_dir": null
+      }
+    ]
+  },
+  "identity": {
+    "product_build": {
+      "resolution": "git",
+      "revision": null,
+      "dirty_sha256": null
+    },
+    "vlm": {
+      "provider": "doubao",
+      "model": "doubao-seed-2.1-lite",
+      "capabilities": [
+        "vision",
+        "text"
+      ],
+      "base_url": null
+    },
+    "agent": {
+      "model_profile": "big_model",
+      "endpoint_model": "doubao-seed-2.1-lite",
+      "base_url": null,
+      "reasoning": true,
+      "graph_enabled": true,
+      "turn_timeout": null,
+      "tool_budget": {
+        "reasoning_max_model_calls": 3,
+        "reasoning_max_tool_calls": 3,
+        "reasoning_max_search_calls": 1,
+        "reasoning_max_other_tool_calls": 3
+      }
+    },
+    "asr": {
+      "backend": "qwen_asr",
+      "model": "Qwen3-ASR",
+      "base_url_env": "SENTRIX_QWEN_ASR_BASE_URL",
+      "required_for_speech": true,
+      "spoken_as_doubao": false
+    },
+    "embedding": {
+      "backend": "wemm",
+      "signature": null
+    },
+    "judge": {
+      "provider_id": null,
+      "model": null,
+      "url": null
+    },
+    "code": {
+      "migrations_dir": "/home/asus/Github/sentrix-multimodal-v3/apps/api/src/sentrix/infrastructure/persistence/migrations"
+    }
+  },
+  "baselines": {
+    "image_freeze": "/home/asus/benchmarks/sentrix-atm-video-20261126/artifacts/P0/image-authority.json",
+    "video_manifest": "/home/asus/benchmarks/sentrix-atm-video-20261126/artifacts/build/video-manifest.json",
+    "pilot": "/home/asus/benchmarks/sentrix-atm-video-20261126/artifacts/build/pilot-12.json",
+    "registration": "/home/asus/benchmarks/sentrix-atm-video-20261126/artifacts/build/registration.json",
+    "model_call_ledger": "/home/asus/benchmarks/sentrix-atm-video-20261126/artifacts/build/model-call-ledger.jsonl"
+  },
+  "resolution_notes": {
+    "product_build": "inspect 从 source.repository 的 git HEAD 与 dirty diff 计算；不手填 hash",
+    "vlm_agent_base_url": "优先读取 Photobench /config 的 runtime_config.model_base_url；缺失即 inspect 失败",
+    "judge": "优先读取 Photobench /config 的 judge_provider_id/judge_model/judge_url；密钥永不写入",
+    "embedding_signature": "由当前候选运行时的 embedding identity 导出；缺失即 inspect 失败",
+    "asr": "独立 qwen_asr 后端；不得冒称豆包，也不得把未配置当作空转写通过"
+  }
+}

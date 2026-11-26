@@ -439,3 +439,59 @@ def test_migration_source_changed_during_copy_cannot_certify_snapshot(tmp_path, 
     with pytest.raises(ValueError, match="producer migration SQL changed"):
         snapshot.create(data, tmp_path / "frozen", identity, pid, producer_migrations=migrations)
     assert not (tmp_path / "frozen").exists()
+
+
+def test_native_frame_audio_paths_are_relocated_and_inventoried(tmp_path, memory):
+    data, pid, identity = memory
+    video = data / "media/video.mp4"
+    frame = data / "media/frame.jpg"
+    video.write_bytes(b"video")
+    frame.write_bytes(b"frame")
+    payload = {
+        "id": "video",
+        "groups": [
+            {
+                "group_id": "video:group:1",
+                "frames": [{"frame_id": "frame", "frame_path": str(frame), "timestamp_sec": 0.0}],
+            }
+        ],
+        "audio_track": {"audio_path": str(video), "source_start_sec": 0.0},
+    }
+    with sqlite3.connect(data / "sentrix.db") as db:
+        db.execute(
+            "CREATE TABLE video_memory_records("
+            "video_id TEXT, record_id TEXT, payload TEXT, PRIMARY KEY(video_id, record_id))"
+        )
+        db.executemany(
+            "INSERT INTO assets VALUES (?, ?, ?)",
+            [
+                ("video", str(video), "video-metadata"),
+                ("frame", str(frame), "frame-metadata"),
+            ],
+        )
+        db.execute(
+            "INSERT INTO video_memory_records VALUES (?, ?, ?)",
+            ("video", "video", json.dumps(payload)),
+        )
+    frozen = tmp_path / "frozen"
+    snapshot.create(data, frozen, identity, pid, producer_migrations=tmp_path / "migrations")
+    run = tmp_path / "run"
+    snapshot.restore(frozen, run, identity, consumer_migrations=tmp_path / "migrations")
+    with sqlite3.connect(run / "sentrix.db") as db:
+        restored = json.loads(
+            db.execute(
+                "SELECT payload FROM video_memory_records WHERE video_id='video' AND record_id='video'"
+            ).fetchone()[0]
+        )
+    assert restored["groups"][0]["frames"][0]["frame_path"] == str(run / "media/frame.jpg")
+    assert restored["audio_track"]["audio_path"] == str(run / "media/video.mp4")
+    manifest_path = snapshot.native_paths_manifest_path(
+        snapshot.receipt_path_for(run)
+    )
+    manifest = json.loads(manifest_path.read_text())
+    assert {item["field"] for item in manifest["entries"]} == {"frame_path", "audio_path"}
+    receipt = snapshot.verify_restored(
+        frozen, run, identity, consumer_migrations=tmp_path / "migrations"
+    )
+    assert receipt["native_path_relocations"] == 2
+    assert receipt["native_paths_manifest"] == str(manifest_path)

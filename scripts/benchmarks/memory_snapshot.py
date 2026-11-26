@@ -25,6 +25,7 @@ import portalocker
 
 VERSION = 3
 SQLITE_FILES = frozenset({"sentrix.db", "sentrix.db-wal", "sentrix.db-shm"})
+NATIVE_PATH_FIELDS = frozenset({"frame_path", "audio_path"})
 IDENTITY_KEYS = frozenset(
     {
         "dataset_sha256",
@@ -247,6 +248,103 @@ def _asset_paths(root: Path, source_root: Path, files: dict[str, Any]) -> list[t
     return result
 
 
+def _walk_native_paths(value: object) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in NATIVE_PATH_FIELDS and isinstance(child, str):
+                found.append((key, child))
+            else:
+                found.extend(_walk_native_paths(child))
+    elif isinstance(value, list):
+        for child in value:
+            found.extend(_walk_native_paths(child))
+    return found
+
+
+def _rewrite_native_paths(value: object, mapping: dict[str, str], replaced: set[str]) -> None:
+    if isinstance(value, dict):
+        for key, child in list(value.items()):
+            if key in NATIVE_PATH_FIELDS and isinstance(child, str) and child in mapping:
+                replaced.add(child)
+                value[key] = mapping[child]
+            else:
+                _rewrite_native_paths(child, mapping, replaced)
+    elif isinstance(value, list):
+        for child in value:
+            _rewrite_native_paths(child, mapping, replaced)
+
+
+def native_path_refs(root: Path, source_root: Path, files: dict[str, Any]) -> list[dict[str, str]]:
+    """Validate native frame_path/audio_path against the snapshot's own media tree."""
+    with _read_database(root) as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "video_memory_records" not in tables:
+            return []
+        rows = db.execute(
+            "SELECT video_id, record_id, payload FROM video_memory_records ORDER BY 1, 2"
+        ).fetchall()
+    refs: list[dict[str, str]] = []
+    for video_id, record_id, raw in rows:
+        try:
+            payload = json.loads(raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("native video payload is not valid JSON") from exc
+        for field, value in _walk_native_paths(payload):
+            path = Path(value)
+            if not path.is_absolute() or ".." in path.parts or str(path) != value:
+                raise ValueError("native media path must be a canonical absolute path")
+            try:
+                relative = path.relative_to(source_root)
+            except ValueError as exc:
+                raise ValueError("native media path is outside source_root") from exc
+            if len(relative.parts) < 2 or relative.parts[0] != "media":
+                raise ValueError("native media path is outside the media subtree")
+            name = relative.as_posix()
+            if name not in files or not (root / relative).is_file():
+                raise ValueError("native media file is missing from the snapshot")
+            refs.append(
+                {
+                    "video_id": str(video_id),
+                    "record_id": str(record_id),
+                    "field": field,
+                    "from": value,
+                    "relative": name,
+                }
+            )
+    return refs
+
+
+def relocate_native_paths(
+    db: sqlite3.Connection, refs: list[dict[str, str]], destination: Path
+) -> None:
+    grouped: dict[tuple[str, str], dict[str, str]] = {}
+    for ref in refs:
+        grouped.setdefault((ref["video_id"], ref["record_id"]), {})[ref["from"]] = str(
+            destination / ref["relative"]
+        )
+    for (video_id, record_id), mapping in grouped.items():
+        row = db.execute(
+            "SELECT payload FROM video_memory_records WHERE video_id=? AND record_id=?",
+            (video_id, record_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("native video record changed during restore")
+        payload = json.loads(row[0])
+        replaced: set[str] = set()
+        _rewrite_native_paths(payload, mapping, replaced)
+        if set(mapping) - replaced:
+            raise ValueError("native video path mapping is incomplete")
+        db.execute(
+            "UPDATE video_memory_records SET payload=? WHERE video_id=? AND record_id=?",
+            (json.dumps(payload, ensure_ascii=False, allow_nan=False), video_id, record_id),
+        )
+
+
+def native_paths_manifest_path(receipt_path: Path) -> Path:
+    return receipt_path.parent / (receipt_path.name + ".native-paths.json")
+
+
 def receipt_path_for(destination: Path) -> Path:
     return destination.parent / (destination.name + ".restore-receipt.json")
 
@@ -292,6 +390,12 @@ def validate_restore_receipt(
         or files["sentrix.db"].get("sha256") != sha
     ):
         raise ValueError("restore receipt has invalid relocation or database facts")
+    native_count = receipt.get("native_path_relocations", 0)
+    if not isinstance(native_count, int) or isinstance(native_count, bool) or native_count < 0:
+        raise ValueError("restore receipt has invalid native path relocation count")
+    native_manifest = receipt.get("native_paths_manifest")
+    if native_manifest is not None and not isinstance(native_manifest, str):
+        raise ValueError("restore receipt native path manifest is invalid")
 
 
 def verify_restored(
@@ -315,6 +419,19 @@ def verify_restored(
         raise ValueError("restored media or index integrity mismatch")
     if len(_asset_paths(destination, destination, files)) != receipt["relocated_assets"]:
         raise ValueError("restored asset path count mismatch")
+    restored_native = native_path_refs(destination, destination, files)
+    if len(restored_native) != receipt.get("native_path_relocations", 0):
+        raise ValueError("restored native path count mismatch")
+    native_manifest = receipt.get("native_paths_manifest")
+    if native_manifest is not None:
+        payload = json.loads(Path(native_manifest).read_text())
+        entries = payload.get("entries") or []
+        if len(entries) != len(restored_native):
+            raise ValueError("native path manifest count mismatch")
+        expected = {(item["record_id"], item["field"], item["relative"]) for item in restored_native}
+        actual = {(item["record_id"], item["field"], item["relative"]) for item in entries}
+        if actual != expected:
+            raise ValueError("native path manifest differs from restored database")
     return receipt
 
 
@@ -343,6 +460,7 @@ def create(
         facts = database_facts(source)
         validate_migration_contract(contract, facts)
         _asset_paths(source, source, before)
+        native_path_refs(source, source, before)
         temporary = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=destination.parent))
         try:
             copy_tree(source, temporary / "data")
@@ -418,13 +536,18 @@ def restore(
     receipt_path = (receipt_path or receipt_path_for(destination)).resolve()
     if receipt_path.exists():
         raise ValueError("restore receipt already exists")
+    native_manifest_path = native_paths_manifest_path(receipt_path)
+    if native_manifest_path.exists():
+        raise ValueError("native path manifest already exists")
     for tree in (snapshot, destination, source_root):
-        if receipt_path == tree or tree in receipt_path.parents:
-            raise ValueError("restore receipt must be outside the source and destination trees")
+        for artifact in (receipt_path, native_manifest_path):
+            if artifact == tree or tree in artifact.parents:
+                raise ValueError("restore receipt must be outside the source and destination trees")
     destination.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".restore-", dir=destination.parent))
     published_receipt = False
+    published_native = False
     try:
         copied_root = temporary / "data"
         copy_tree(snapshot / "data", copied_root)
@@ -436,6 +559,7 @@ def restore(
         ):
             raise ValueError("snapshot changed during restore")
         paths = _asset_paths(copied_root, source_root, manifest["files"])
+        native_refs = native_path_refs(copied_root, source_root, manifest["files"])
         with contextlib.closing(sqlite3.connect(copied_root / "sentrix.db")) as db:
             with db:
                 for asset_id, old, relative in paths:
@@ -445,6 +569,7 @@ def restore(
                     )
                     if result.rowcount != 1:
                         raise ValueError("asset path changed during relocation")
+                relocate_native_paths(db, native_refs, destination)
             # Consolidate copied WAL into this independent DB; never touch the source.
             checkpoint = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if checkpoint and checkpoint[0] != 0:
@@ -459,6 +584,11 @@ def restore(
         relocated = _asset_paths(copied_root, destination, files)
         if [(i, name) for i, _, name in relocated] != [(i, name) for i, _, name in paths]:
             raise ValueError("restored asset mapping differs from snapshot")
+        restored_native = native_path_refs(copied_root, destination, files)
+        if [(item["record_id"], item["field"], item["relative"]) for item in restored_native] != [
+            (item["record_id"], item["field"], item["relative"]) for item in native_refs
+        ]:
+            raise ValueError("restored native path mapping differs from snapshot")
         receipt = {
             "schema_version": 1,
             "manifest_sha256": manifest_sha,
@@ -466,6 +596,8 @@ def restore(
             "from_root": str(source_root),
             "to_root": str(destination),
             "relocated_assets": len(paths),
+            "native_path_relocations": len(native_refs),
+            "native_paths_manifest": str(native_manifest_path),
             "post_restore_database_sha256": files["sentrix.db"]["sha256"],
             "database": facts,
             "migration_contract_sha256": manifest["migration_contract"]["sha256"],
@@ -481,6 +613,30 @@ def restore(
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        native_payload = {
+            "schema_version": 1,
+            "manifest_sha256": manifest_sha,
+            "from_root": str(source_root),
+            "to_root": str(destination),
+            "entries": [
+                {
+                    **item,
+                    "to": str(destination / item["relative"]),
+                }
+                for item in native_refs
+            ],
+        }
+        native_json = json.dumps(native_payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        with tempfile.NamedTemporaryFile(dir=native_manifest_path.parent, delete=False) as native_file:
+            native_temp = Path(native_file.name)
+            native_file.write(native_json.encode("utf-8"))
+            native_file.flush()
+            os.fsync(native_file.fileno())
+        try:
+            os.link(native_temp, native_manifest_path)
+            published_native = True
+        finally:
+            native_temp.unlink()
         # A custom receipt may live on a different filesystem.
         with tempfile.NamedTemporaryFile(dir=receipt_path.parent, delete=False) as receipt_file:
             receipt_temp = Path(receipt_file.name)
@@ -494,6 +650,8 @@ def restore(
             receipt_temp.unlink()
         copied_root.rename(destination)
     except Exception:
+        if published_native:
+            native_manifest_path.unlink()
         if published_receipt:
             receipt_path.unlink()
         raise
