@@ -304,7 +304,11 @@ def _resolve_identity(
     judge = dig(config, "identity.judge") or {}
     judge_provider = judge.get("provider_id") or pb_config.get("default_judge_provider_id")
     judge_model = judge.get("model") or pb_config.get("judge_model")
-    judge_url = judge.get("url") or pb_config.get("judge_url")
+    judge_url = (
+        judge.get("url")
+        or pb_config.get("judge_url")
+        or pb_config.get("default_judge_url")
+    )
     if strict:
         for field, value in (
             ("judge.provider_id", judge_provider),

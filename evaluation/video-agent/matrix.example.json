@@ -81,12 +81,12 @@
         "vision",
         "text"
       ],
-      "base_url": null
+      "base_url": "https://ark.cn-beijing.volces.com/api/plan/v3"
     },
     "agent": {
       "model_profile": "doubao-seed-2.1-lite",
       "endpoint_model": "doubao-seed-2.1-lite",
-      "base_url": null,
+      "base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
       "reasoning": true,
       "graph_enabled": true,
       "turn_timeout": 3660,
@@ -106,12 +106,12 @@
     },
     "embedding": {
       "backend": "wemm",
-      "signature": null
+      "signature": "wemm:/home/asus/models/WeMM-Embedding-2B:dim=2048:matryoshka=64,128,256,512,1024,2048"
     },
     "judge": {
-      "provider_id": null,
-      "model": null,
-      "url": null
+      "provider_id": "volcengine-doubao-seed-2.1-lite",
+      "model": "doubao-seed-2.1-lite",
+      "url": "https://ark.cn-beijing.volces.com/api/plan/v3"
     },
     "code": {
       "migrations_dir": "/home/asus/Github/sentrix-multimodal-v3/apps/api/src/sentrix/infrastructure/persistence/migrations"
