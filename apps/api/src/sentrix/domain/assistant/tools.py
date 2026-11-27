@@ -403,9 +403,9 @@ FINAL_ANSWER = ToolSpec(
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    f"本回合结果集中要交付的对象 handle/ref_token（资产或事件），"
+                    f"本回合要交付对象的 delivery_ref/ref_token 字符串（资产或事件），"
                     f"或 read_memory 返回的成员 object_id，最多 {MAX_DELIVERED_OBJECTS} 个；"
-                    "不交付填空数组。"
+                    "不交付填空数组。也兼容 {ref_token|token|object_id} 对象形态，但优先用字符串。"
                 ),
                 "maxItems": MAX_DELIVERED_OBJECTS,
             },

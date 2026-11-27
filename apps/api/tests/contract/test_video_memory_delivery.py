@@ -5,10 +5,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
-from sentrix.application.assistant.read_memory import ReadMemory, ReadMemoryRequest
-from sentrix.application.assistant.run_turn import RunTurn, _Session
+from sentrix.application.assistant.read_memory import (
+    ReadMemory,
+    ReadMemoryRequest,
+    build_video_asset_payload,
+)
+from sentrix.application.assistant.run_turn import RunTurn, _Session, _tool_status_text
+from sentrix.application.assistant.tool_outcome import ToolOutcome
 from sentrix.application.assistant.tool_reads import MemoryReadTools
 from sentrix.application.assistant.tools import AssistantToolbox
 from sentrix.application.memories.read_memory_view import AssetReadView, EventReadView
@@ -222,6 +228,113 @@ def test_keyframe_delivery_keeps_source_video_and_seconds() -> None:
     assert attachment.source_end_sec == 12.5
 
 
+def test_structured_object_selection_is_not_silently_dropped() -> None:
+    asset = _asset("asset_f07", media_type=MediaType.IMAGE, file_name="f07.jpg")
+    ref = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="asset_f07",
+        source_kind="image_asset",
+    )
+    selection = [
+        {
+            "kind": "asset",
+            "ref_token": "rs1:photo_1",
+            "object_id": "asset_f07",
+        }
+    ]
+    outcome = _toolbox(
+        {"rs1:photo_1": ref, "asset_f07": ref}, {"asset_f07": asset}
+    ).deliver("rs1", selection, scope_id=SCOPE)
+    assert outcome.ok
+    assert outcome.observation["delivered"] == 1
+    assert outcome.observation["delivery_status"] == "delivered"
+    assert outcome.observation["requested_count"] == 1
+    assert outcome.observation["normalized_count"] == 1
+    assert outcome.attachments[0].asset_id == "asset_f07"
+
+
+def test_explicit_empty_selection_is_none_requested() -> None:
+    outcome = _toolbox({}, {}).deliver("rs1", [], scope_id=SCOPE)
+    assert outcome.ok
+    assert outcome.observation["delivery_status"] == "none_requested"
+    assert outcome.observation["requested_count"] == 0
+    assert outcome.observation["rejected_items"] == []
+
+
+def test_nonempty_selection_cannot_end_as_successful_zero() -> None:
+    outcome = _toolbox({}, {}).deliver(
+        "rs1",
+        [{"ref_token": "rs1:photo_9", "object_id": "asset_missing"}],
+        scope_id=SCOPE,
+    )
+    assert not outcome.ok
+    assert outcome.failure_reason == "bad_handle"
+    assert outcome.observation["delivered"] == 0
+    assert outcome.observation["delivery_status"] == "failed"
+    assert outcome.observation["requested_count"] == 1
+    assert outcome.observation["rejected_items"][0]["reason"] == "unknown_handle"
+
+
+def test_conflicting_identity_clues_are_rejected_with_reason() -> None:
+    first = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="asset_a",
+        source_kind="image_asset",
+    )
+    second = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="asset_b",
+        source_kind="image_asset",
+    )
+    assets = {
+        "asset_a": _asset("asset_a", media_type=MediaType.IMAGE, file_name="a.jpg"),
+        "asset_b": _asset("asset_b", media_type=MediaType.IMAGE, file_name="b.jpg"),
+    }
+    outcome = _toolbox(
+        {"rs1:photo_1": first, "asset_b": second}, assets
+    ).deliver(
+        "rs1",
+        [{"ref_token": "rs1:photo_1", "object_id": "asset_b"}],
+        scope_id=SCOPE,
+    )
+    assert not outcome.ok
+    assert outcome.observation["rejected_items"][0]["reason"] == "conflicting_reference"
+
+
+def test_partial_selection_reports_both_delivery_and_rejection() -> None:
+    ref = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="asset_a",
+        source_kind="image_asset",
+    )
+    assets = {"asset_a": _asset("asset_a", media_type=MediaType.IMAGE, file_name="a.jpg")}
+    outcome = _toolbox({"rs1:photo_1": ref}, assets).deliver(
+        "rs1",
+        ["rs1:photo_1", "rs1:photo_9"],
+        scope_id=SCOPE,
+    )
+    assert outcome.ok
+    assert outcome.observation["delivery_status"] == "partial"
+    assert outcome.observation["delivered"] == 1
+    assert outcome.observation["rejected_items"][0]["value"] == "rs1:photo_9"
+
+
+def test_non_array_selection_is_an_explicit_invalid_selection() -> None:
+    outcome = _toolbox({}, {}).deliver(
+        "rs1", {"ref_token": "rs1:photo_1"}, scope_id=SCOPE
+    )
+    assert not outcome.ok
+    assert outcome.failure_reason == "invalid_selection"
+    assert outcome.observation["delivery_status"] == "invalid_selection"
+    assert outcome.observation["rejected_items"][0]["reason"] == (
+        "selected_object_handles_must_be_array"
+    )
+
+
 def test_original_video_delivery_is_deduped_by_root() -> None:
     video = _asset("video1", media_type=MediaType.VIDEO, file_name="video1.mp4")
     refs = {
@@ -377,6 +490,32 @@ def test_final_soft_reminder_is_issued_at_most_once() -> None:
     second = runner._finalize_answer(session, messages, "妈妈说要去上海。")
     assert second == "妈妈说要去上海。"
     assert len(messages) == 1
+
+
+def test_final_progress_text_distinguishes_partial_and_failure() -> None:
+    partial = ToolOutcome(
+        observation={
+            "delivered": 1,
+            "delivery_status": "partial",
+            "rejected_items": [{"position": 2, "reason": "unseen_object"}],
+        },
+        model_visible={},
+        attachments=(),
+    )
+    assert "1 项未被接受" in _tool_status_text("final_answer", partial)
+
+    failed = ToolOutcome(
+        observation={"delivered": 0, "delivery_status": "failed", "rejected_items": []},
+        model_visible={"error": "bad_handle"},
+        failure_reason="bad_handle",
+    )
+    assert "交付失败" in _tool_status_text("final_answer", failed)
+
+    none_requested = ToolOutcome(
+        observation={"delivered": 0, "delivery_status": "none_requested"},
+        model_visible={},
+    )
+    assert "未要求交付" in _tool_status_text("final_answer", none_requested)
 
 
 def test_an_attempted_type_is_not_re_nagged() -> None:
@@ -706,6 +845,81 @@ def test_video_keyframe_read_aligns_with_image_asset_observation_and_seconds() -
         "event_type",
         "field_states",
     }
+
+
+def _read_tools_shell(views) -> MemoryReadTools:
+    tools = object.__new__(MemoryReadTools)
+    tools._views = views  # type: ignore[attr-defined]
+    tools._handles = {}  # type: ignore[attr-defined]
+    tools._ambiguous = set()  # type: ignore[attr-defined]
+    tools._refs = {}  # type: ignore[attr-defined]
+    tools._turn_result_sets = set()  # type: ignore[attr-defined]
+    return tools
+
+
+def test_group_read_registers_parent_video_as_deliverable() -> None:
+    views = _VideoReadViews()
+    tools = _read_tools_shell(views)
+    payload = _read_event(views, views.group)
+
+    tokens = tools._register_payload(payload, scope_id=SCOPE)
+    root = next(item for item in tokens if item.get("source") == "root_video")
+    assert root["delivery_ref"] == VIDEO
+
+    ref, reason = tools.resolve_deliverable_detail(VIDEO, scope_id=SCOPE)
+    assert reason == ""
+    assert ref is not None
+    assert ref.object_id == VIDEO
+    assert ref.resolved_source_kind == "video_asset"
+
+
+def test_video_asset_content_registers_every_returned_group() -> None:
+    views = _VideoReadViews()
+    tools = _read_tools_shell(views)
+    payload = build_video_asset_payload(replace(views.asset, groups=(views.group,)))
+
+    tokens = tools._register_video_content(payload, scope_id=SCOPE)
+    assert any(item["object_id"] == GROUP for item in tokens)
+    ref, reason = tools.resolve_deliverable_detail(GROUP, scope_id=SCOPE)
+    assert reason == ""
+    assert ref is not None and ref.object_id == GROUP
+
+
+def test_keyframe_plus_its_root_video_is_delivered_as_the_video() -> None:
+    keyframe = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="frame1",
+        source_kind="video_keyframe",
+        root_asset_id="video1",
+    )
+    video = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="video1",
+        source_kind="video_asset",
+        root_asset_id="video1",
+    )
+    assets = {
+        "frame1": _asset(
+            "frame1",
+            media_type=MediaType.IMAGE,
+            file_name="frame1.jpg",
+            parent="video1",
+            derived="video_keyframe",
+            timestamp=12.5,
+        ),
+        "video1": _asset("video1", media_type=MediaType.VIDEO, file_name="video1.mp4"),
+    }
+    outcome = _toolbox({"rs1:photo_1": keyframe, "video1": video}, assets).deliver(
+        "rs1",
+        [{"ref_token": "rs1:photo_1", "object_id": "video1", "kind": "asset"}],
+        scope_id=SCOPE,
+    )
+    assert outcome.ok
+    assert outcome.observation["delivery_status"] == "delivered"
+    assert outcome.attachments[0].asset_id == "video1"
+    assert outcome.attachments[0].source_kind == "video_asset"
 
 
 class _ImageReadViews:

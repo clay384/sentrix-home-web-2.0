@@ -157,7 +157,7 @@ SYSTEM_PROMPT = """你是这个家庭相册的图片与视频记忆助手。用�
 - 工具不支持的条件如实说明，不要静默换条件。
 
 【怎样结束】
-- 用 final_answer 给出回答并结束本轮。要交付的对象，把本轮结果集里的 handle 填进 selected_object_handles。
+- 用 final_answer 给出回答并结束本轮。要交付的对象，把工具返回的 delivery_ref 或 ref_token 字符串填进 selected_object_handles；read_memory 的成员也可用其 object_id。不要填裸 handle；对象形态会被兼容，但字符串最稳妥。
 - final_answer 接受图片事件、原图、原视频、视频片段（组/场景）与已有关键帧；视频事件不以缺 document_id 被拒绝。事件题交付片段事件或原视频；资产题交付关键帧或原视频；list 类题目按 root 映射最终交付附件。
 - 没有相关记录时可以不交付；不确定不是不交付的理由，把相关对象交出去让用户自己看。
 - 回答里不要出现内部数据库 ID、工具名、参数名或 handle；用画面里的人事物指代。
@@ -1932,10 +1932,14 @@ class RunTurn:
             # 历史调用/旧回合数据兼容；新提示词只使用 selected_object_handles。
             raw_handles = arguments.get("selected_image_handles")
         if raw_handles is None:
-            raw_handles = arguments.get("object_handles") or arguments.get("handles")
-        handles = (
-            [item for item in raw_handles if isinstance(item, str)] if isinstance(raw_handles, list) else []
-        )
+            raw_handles = arguments.get("object_handles")
+        if raw_handles is None:
+            raw_handles = arguments.get("handles")
+        # **不要在这里过滤非字符串。** 模型实际会传
+        # ``{ref_token, object_id, kind}`` 对象；旧代码只保留字符串，把非空选择变成
+        # ``[]``，交付层于是把它当成合法的「本轮不交付」。归一化与逐项原因交给
+        # ``deliver()``，它决定合法空交付、部分交付还是失败。
+        handles = raw_handles
 
         # ``source_citations`` 必须真实校验：引用只认本轮实际返回/读取过的对象。
         # 校验失败让模型改一次，不静默丢掉——声明了引用却没用，等于没有引用。
@@ -1991,7 +1995,7 @@ class RunTurn:
         self._tool_event(
             session,
             call,
-            ProgressStatus.OK if outcome.ok else ProgressStatus.DENIED,
+            _final_outcome_status(outcome),
             _tool_status_text(call.name, outcome),
             "tool_result" if outcome.ok else "tool_error",
             # **终止动作也要记参数与结果。** 此前这一处没有 ``extra``，于是
@@ -2488,6 +2492,13 @@ def _status_for(reason: TerminationReason) -> TurnStatus:
     return TurnStatus.PARTIAL
 
 
+def _final_outcome_status(outcome: ToolOutcome) -> ProgressStatus:
+    status = str(outcome.observation.get("delivery_status") or "")
+    if not outcome.ok:
+        return ProgressStatus.DENIED
+    return ProgressStatus.PARTIAL if status == "partial" else ProgressStatus.OK
+
+
 def _tool_status_text(name: str, outcome: ToolOutcome) -> str:
     if name == "get_result_page":
         # **必须报页号。** 原先它与 ``search_memories`` 共用一句「结果集里共有 N 张候选
@@ -2501,7 +2512,15 @@ def _tool_status_text(name: str, outcome: ToolOutcome) -> str:
         return f"结果集里共有 {total} 张候选照片。" if total else "这次检索没有匹配到照片。"
     if name == FINAL_ANSWER_TOOL:
         delivered = int(outcome.observation.get("delivered") or 0)
-        return f"已把 {delivered} 张照片交给用户。" if delivered else "已给出回答。"
+        status = str(outcome.observation.get("delivery_status") or "")
+        rejected = len(outcome.observation.get("rejected_items") or ())
+        if not outcome.ok:
+            return f"已给出回答，但素材交付失败（{outcome.failure_reason}）。"
+        if status == "none_requested":
+            return "已给出回答（本轮未要求交付素材）。"
+        if status == "partial":
+            return f"已交付 {delivered} 个对象，{rejected} 项未被接受。"
+        return f"已交付 {delivered} 个对象。" if delivered else "已给出回答。"
     if name == "get_person_profile":
         return "已读取人物档案。" if outcome.observation.get("found") else "没有这位人物的档案。"
     if name == "read_photo_text":

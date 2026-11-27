@@ -32,6 +32,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from sentrix.application.assistant.delivery_targets import (
+    DeliverySelection,
+    DeliverySelectionItem,
+    normalize_delivery_selection,
+)
 from sentrix.application.assistant.query_memory_facts import QueryMemoryFacts
 from sentrix.application.assistant.tool_outcome import ToolOutcome, failure
 from sentrix.application.assistant.tool_reads import MemoryReadTools
@@ -90,6 +95,122 @@ _PERSON_PHOTOS = re.compile(
 _SUMMARY_TEXT_LIMIT = 300
 _SUMMARY_OCR_LIMIT = 120
 _SUMMARY_LIST_LIMIT = 8
+
+
+def _empty_delivery(result_set_id: str, selection: DeliverySelection) -> ToolOutcome:
+    """显式 ``[]``/未选择：合法空交付，不再带 ``rejected`` 误导模型。"""
+    detail = {
+        "result_set_id": result_set_id,
+        "delivered": 0,
+        "delivered_object_count": 0,
+        "delivered_root_count": 0,
+        "requested_count": selection.requested_count,
+        "normalized_count": 0,
+        "resolved_count": 0,
+        "delivery_status": "none_requested",
+        "rejected": [],
+        "rejected_items": [],
+        "normalized_selection": _selection_payload(selection),
+        "resolution_sources": [],
+    }
+    return ToolOutcome(
+        observation=detail,
+        model_visible={**_model_delivery(detail), "note": "这一轮没有要展示给用户的素材。"},
+    )
+
+
+def _selection_failure(
+    reason: str,
+    message: str,
+    *,
+    selection: DeliverySelection,
+    result_set_id: str,
+) -> ToolOutcome:
+    """非空选择但没有进入解析循环时的失败，保留原始选择和逐项原因。"""
+    rejected_items = [
+        {
+            "position": item.position,
+            "reason": item.reason or item.error or reason,
+            "value": item.display,
+        }
+        for item in selection.items
+    ]
+    if not rejected_items:
+        rejected_items = [
+            {"position": 0, "reason": selection.reason or reason, "value": ""}
+        ]
+    detail = {
+        "result_set_id": result_set_id,
+        "delivered": 0,
+        "delivered_object_count": 0,
+        "delivered_root_count": 0,
+        "requested_count": selection.requested_count,
+        "normalized_count": sum(1 for item in selection.items if not item.error),
+        "resolved_count": 0,
+        "delivery_status": "invalid_selection" if reason == "invalid_selection" else "failed",
+        "rejected": [item["value"] for item in rejected_items if item["value"]],
+        "rejected_items": rejected_items,
+        "normalized_selection": _selection_payload(selection),
+        "resolution_sources": [],
+    }
+    return ToolOutcome(
+        observation=detail,
+        model_visible={**_model_delivery(detail), "error": reason, "message": message},
+        failure_reason=reason,
+    )
+
+
+def _rejection(
+    item: DeliverySelectionItem, reason: str, message: str = ""
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        "position": item.position,
+        "reason": reason,
+        "value": item.display,
+    }
+    if message:
+        row["message"] = message
+    return row
+
+
+_INTERNAL_DELIVERY_FIELDS = {"normalized_selection", "resolution_sources"}
+
+
+def _model_delivery(detail: Mapping[str, object]) -> dict[str, object]:
+    """模型可见的交付结果不重复暴露内部解析表；原始参数已在轨迹里。"""
+    return {
+        key: value for key, value in detail.items() if key not in _INTERNAL_DELIVERY_FIELDS
+    }
+
+
+def _selection_payload(selection: DeliverySelection) -> list[dict[str, object]]:
+    return [
+        {
+            "position": item.position,
+            "tokens": list(item.tokens),
+            "object_ids": list(item.object_ids),
+            "object_kind": item.object_kind,
+            "scope_id": item.scope_id,
+            "root_asset_id": item.root_asset_id,
+            "error": item.error,
+            "reason": item.reason,
+        }
+        for item in selection.items
+    ]
+
+
+def _delivery_counts(attachments: Sequence[Attachment]) -> dict[str, int]:
+    objects = {
+        (item.object_kind, item.source_kind, item.event_id or item.asset_id)
+        for item in attachments
+    }
+    roots = {
+        item.root_asset_id or item.asset_id or item.event_id for item in attachments
+    }
+    return {
+        "delivered_object_count": len(objects),
+        "delivered_root_count": len(roots),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,12 +394,12 @@ class AssistantToolbox:
     def deliver(
         self,
         result_set_id: str,
-        handles: Sequence[Any],
+        handles: object = None,
         *,
         scope_id: str,
         fallback_result_set_ids: Sequence[str] = (),
     ) -> ToolOutcome:
-        """把终止动作里的 ``selected_image_handles`` 解成可打开的附件。
+        """把终止动作里的选择解成可打开的附件。
 
         **它不是一次工具调用**：调用方是 ``run_turn`` 的收尾分支，交付与作答在同一步里
         完成（1.0 ``runtime.py:309`` 的 ``final`` 动作字段）。走 ``execute()`` 那条路
@@ -287,7 +408,22 @@ class AssistantToolbox:
         ``fallback_result_set_ids`` 是本轮更早的结果集。模型可能先检索 A、再检索 B，
         最后交付 A 里的 handle；只认 ``current_result_set_id`` 会把这种正确交付判成
         ``unknown_result_set``（实测 41 次）。按顺序尝试，第一个存在且 scope 匹配的胜出。
+
+        ``handles`` 是 final 的原始参数，不是字符串数组。模型实际会传结构化引用对象
+        （item6 的 ``{ref_token, object_id, kind}``）；旧入口只保留字符串，把非空选择
+        静默过滤成 ``[]``，随后被当成合法的「本轮不交付」。这里先归一化，再逐项解析，
+        任何未交付的选择都必须带原因出现在结果里。
         """
+        selection = normalize_delivery_selection(handles)
+        if selection.status == "invalid":
+            return _selection_failure(
+                "invalid_selection",
+                "selected_object_handles 必须是数组；请传字符串 delivery_ref/ref_token 或含 "
+                "ref_token/token/object_id 的对象。",
+                selection=selection,
+                result_set_id="",
+            )
+
         candidates = [result_set_id, *fallback_result_set_ids]
         result_sets = []
         seen_sets: set[str] = set()
@@ -302,165 +438,260 @@ class AssistantToolbox:
         if result_set is None:
             # **空交付在没有结果集时是合法的。** 模型明确回答「这轮不交图」，
             # 不该因为一次检索都没做就变成 unknown_result_set。
-            if not handles:
-                return ToolOutcome(
-                    observation={"result_set_id": "", "delivered": 0, "rejected": []},
-                    model_visible={
-                        "result_set_id": "",
-                        "delivered": 0,
-                        "rejected": [],
-                        "note": "这一轮没有要展示给用户的素材。",
-                    },
-                )
-            return _failure("unknown_result_set", "结果集不存在。请先调用 search_memories。")
+            if selection.status == "none_requested":
+                return _empty_delivery("", selection)
+            return _selection_failure(
+                "unknown_result_set",
+                "结果集不存在。请先调用 search_memories，或明确不交付。",
+                selection=selection,
+                result_set_id="",
+            )
 
-        raw_handles = handles
-        if not isinstance(raw_handles, (list, tuple)):
-            return _failure("missing_handle", 'handles 必须是 handle 数组，例如 ["photo_1"]。')
         # **空数组是合法的「这一轮不交图」，不是错误。** 产品口径写在
         # ``domain/assistant/tools.py`` 的 ``FINAL_ANSWER`` 注释里：「模型没选 → 交付为空
         # 合法」；``tool_policy`` 判「缺」的判据同样是键不在/null/空串，**不是 falsy**。
-        # 此前这里收 ``[]`` 就回 ``missing_handle``，于是「模型明确回答这轮不交图」在轨迹里
-        # 被记成一次失败——同一件事在策略层合法、在交付层是错误码。
-        if not raw_handles:
-            return ToolOutcome(
-                observation={"result_set_id": result_set.id, "delivered": 0, "rejected": []},
-                model_visible={
-                    "result_set_id": result_set.id,
-                    "delivered": 0,
-                    "rejected": [],
-                    "note": "这一轮没有要展示给用户的素材。",
-                },
-            )
+        if selection.status == "none_requested":
+            return _empty_delivery(result_set.id, selection)
 
         attachments: list[Attachment] = []
         rejected: list[str] = []
-        seen: set[str] = set()
-        for item in raw_handles:
-            handle = str(item or "").strip()
-            # 去重与上限照 1.0 ``_normalize_selected_image_handles``（``runtime.py:239-251``）：
-            # 重复的忽略，凑够 ``MAX_DELIVERED_PHOTOS`` 就停。2.0 此前两者都没有——上限
-            # 只在 JSON Schema 的 ``maxItems`` 里声明，那不保证端点会守。
-            if not handle or handle in seen:
-                continue
+        rejected_items: list[dict[str, object]] = []
+        resolved_keys: set[str] = set()
+        normalized_count = 0
+        resolved_count = 0
+        resolution_sources: list[dict[str, object]] = []
+        for item in selection.items:
             if len(attachments) >= MAX_DELIVERED_OBJECTS:
-                break
-            seen.add(handle)
-            # 统一解析器优先：裸短句柄在本回合有歧义时必须拒绝，不能因为当前结果集
-            # 恰好也有一个同名 handle 就任选一个。
-            if self._reads is not None:
-                ref = self._reads.resolve_deliverable(handle, scope_id=scope_id)
-                if ref is None:
-                    rejected.append(handle)
-                    continue
-                attachment = self._attachment_for_ref(ref, handle, scope_id=scope_id)
-                if attachment is None:
-                    rejected.append(handle)
-                    continue
-                attachments.append(attachment)
-                continue
-            # 旧装配（没有统一读取器）保底走结果集条目。
-            entry = None
-            for candidate_set in result_sets:
-                entry = candidate_set.resolve_object(handle)
-                if entry is not None:
-                    break
-            if entry is None:
-                rejected.append(handle)
-                continue
-            if entry.is_event:
-                # 事件交付指向已有详情；视频组/场景没有图片 document_id，不能因此判坏。
-                if entry.stale:
-                    rejected.append(handle)
-                    continue
-                if entry.source_kind in {VIDEO_GROUP, VIDEO_SCENE}:
-                    start, end = self._video_event_seconds(
-                        entry.source_kind, entry.native_locator
-                    )
-                    attachments.append(
-                        Attachment(
-                            handle=handle,
-                            object_kind="event",
-                            event_id=entry.object_id,
-                            title=(
-                                self._reads.label(entry, scope_id=scope_id)
-                                if self._reads is not None
-                                else ""
-                            ),
-                            source_kind=entry.source_kind,
-                            root_asset_id=entry.root_asset_id,
-                            source_start_sec=start,
-                            source_end_sec=end,
-                        )
-                    )
-                    continue
-                if not entry.document_id:
-                    rejected.append(handle)
-                    continue
-                attachments.append(
-                    Attachment(
-                        handle=handle,
-                        object_kind="event",
-                        event_id=entry.object_id,
-                        document_id=entry.document_id,
-                        document_revision=entry.document_revision,
-                        title=(
-                            self._reads.label(entry, scope_id=scope_id)
-                            if self._reads is not None
-                            else ""
-                        ),
-                        source_kind=entry.source_kind,
-                        root_asset_id=entry.root_asset_id,
-                    )
+                rejected.append(item.display)
+                rejected_items.append(
+                    _rejection(item, "limit_exceeded", f"超过单次交付上限 {MAX_DELIVERED_OBJECTS}")
                 )
                 continue
-            asset_id = entry.asset_id
-            if not asset_id:
-                rejected.append(handle)
+            if item.error:
+                rejected.append(item.display)
+                rejected_items.append(_rejection(item, item.reason or item.error))
                 continue
-            asset = self._assets.get(asset_id)
-            if asset is None:
-                # 向量还在、资产没了。产品硬约束第 5 条：只返回**可打开的**原图。
-                log.warning("交付的 handle 指向一个已不存在的资产，已丢弃: %s", asset_id)
-                rejected.append(handle)
-                continue
-            if asset.media_type is MediaType.TEXT:
-                rejected.append(handle)
-                continue
-            attachments.append(
-                self._asset_attachment(
-                    handle,
-                    asset,
-                    source_kind=entry.source_kind,
-                    root_asset_id=entry.root_asset_id,
-                )
+            normalized_count += 1
+            ref, reason, source = self._resolve_delivery_item(
+                item, scope_id=scope_id, result_sets=result_sets
             )
+            resolution_sources.append(
+                {"position": item.position, "source": source, "ok": ref is not None}
+            )
+            if ref is None:
+                rejected.append(item.display)
+                rejected_items.append(_rejection(item, reason or "unresolved_reference"))
+                continue
+            resolved_count += 1
+            if ref.key() in resolved_keys:
+                continue
+            resolved_keys.add(ref.key())
+            handle = item.tokens[0] if item.tokens else ref.object_id
+            attachment = self._attachment_for_ref(ref, handle, scope_id=scope_id)
+            if attachment is None:
+                rejected.append(item.display)
+                rejected_items.append(
+                    _rejection(item, "unavailable_reference", "引用的对象已不可打开")
+                )
+                continue
+            attachments.append(attachment)
 
         attachments = self._dedupe_video_roots(attachments)
+        delivery_status = (
+            "partial"
+            if attachments and rejected_items
+            else "delivered"
+            if attachments
+            else "failed"
+        )
+        counts = _delivery_counts(attachments)
+        detail = {
+            "result_set_id": result_set.id,
+            "delivered": len(attachments),
+            **counts,
+            "requested_count": selection.requested_count,
+            "normalized_count": normalized_count,
+            "resolved_count": resolved_count,
+            "delivery_status": delivery_status,
+            "rejected": rejected,
+            "rejected_items": rejected_items,
+            "normalized_selection": _selection_payload(selection),
+            "resolution_sources": resolution_sources,
+        }
         if not attachments:
-            return _failure(
-                "bad_handle",
-                "这些 handle 都不在当前结果集里。请只用 search_memories / get_result_page 返回的 handle。",
+            # **非空选择不能以 delivered:0 正常结束。** 此前这里直接 `_failure`，
+            # 但错误细节被压成一句话；现在逐项原因随观察一起返回。
+            return ToolOutcome(
+                observation=detail,
+                model_visible={
+                    **_model_delivery(detail),
+                    "note": (
+                        "没有任何选择被交付；逐项原因见 rejected_items。"
+                        "请改用 search_memories/read_memory 返回的 delivery_ref 字符串。"
+                    ),
+                },
+                failure_reason="bad_handle",
             )
         return ToolOutcome(
-            observation={
-                "result_set_id": result_set.id,
-                "delivered": len(attachments),
-                "rejected": rejected,
-            },
+            observation=detail,
             model_visible={
-                "result_set_id": result_set.id,
-                "delivered": len(attachments),
-                "rejected": rejected,
+                **_model_delivery(detail),
                 # **交的是什么，让模型自己看得见。** 此前只有条数，「我交的这张是照片
                 # 还是视频」在模型这一侧无从判断——而它正是「交付了视频抽帧、同时说
                 # 没找到视频」那个矛盾的来源。
                 "media_types": sorted({item.media_type for item in attachments if item.media_type}),
                 "source_kinds": sorted({item.source_kind for item in attachments if item.source_kind}),
-                "note": "这些素材已经展示给用户了；原视频按 root 去重，引用仍保留具体命中组/片段。",
+                "note": (
+                    "这些素材已经展示给用户了；原视频按 root 去重，引用仍保留具体命中组/片段。"
+                    + (
+                        f"另有 {len(rejected_items)} 项未被接受，见 rejected_items。"
+                        if rejected_items
+                        else ""
+                    )
+                ),
             },
             attachments=tuple(attachments),
         )
+
+    def _resolve_delivery_item(
+        self,
+        item: DeliverySelectionItem,
+        *,
+        scope_id: str,
+        result_sets: Sequence[object] = (),
+    ) -> tuple[object | None, str, str]:
+        """解析一项选择，返回 (ref, 具体原因, 解析来源)。
+
+        多条身份线索必须解析到同一个对象；任何一条线索失败都不能静默忽略。
+        """
+        refs: list[tuple[object, str]] = []
+        for token in item.tokens:
+            ref, reason = self._resolve_delivery_token(
+                token, scope_id=scope_id, result_sets=result_sets
+            )
+            if ref is None:
+                return None, reason, "token"
+            refs.append((ref, token))
+        for object_id in item.object_ids:
+            ref, reason = self._resolve_delivery_token(
+                object_id, scope_id=scope_id, result_sets=result_sets
+            )
+            if ref is None:
+                return None, reason, "object_id"
+            refs.append((ref, object_id))
+        if not refs:
+            return None, "invalid_reference", ""
+        first, source = refs[0]
+        for other, _ in refs[1:]:
+            if other.key() != first.key():
+                # 模型常把同一视频的关键帧/组 ref 与它的 root 原片放在一个对象里：
+                # 这不是两个无关对象，而是「这段视频的这一片段」。按 root 归一到
+                # 原视频交付；只有共享 root 且选择里确实有该原片时才允许。
+                root_ref = self._root_lineage_candidate([item[0] for item in refs])
+                if root_ref is None:
+                    return None, "conflicting_reference", source
+                first, source = root_ref, "root_lineage"
+                break
+        if item.object_kind and item.object_kind != first.object_kind.value:
+            return None, "conflicting_reference", source
+        if item.scope_id and first.scope_id and item.scope_id != first.scope_id:
+            return None, "cross_scope", source
+        if item.root_asset_id and first.root_asset_id and item.root_asset_id != first.root_asset_id:
+            return None, "conflicting_reference", source
+        if first.stale:
+            return None, "stale_reference", source
+        if first.scope_id and first.scope_id != scope_id:
+            return None, "cross_scope", source
+        return first, "", source
+
+    def _root_lineage_candidate(self, refs: Sequence[object]) -> object | None:
+        """同一 root 的关键帧/组 + 原片：选择存在歧义时归一到原视频。
+
+        仅当所有引用共享同一个非空 root，且其中确实有一个已解析的原视频资产
+        时成立；两条无 root 的图片、不同 root 的候选仍按冲突处理。
+        """
+        roots = [str(getattr(ref, "root_asset_id", "") or "") for ref in refs]
+        if not roots or any(not root for root in roots) or len(set(roots)) != 1:
+            return None
+        root_id = next(iter(roots))
+        for ref in refs:
+            if getattr(ref, "object_id", "") != root_id:
+                continue
+            if not getattr(ref, "is_event", False):
+                asset = self._assets.get(root_id)
+                if asset is not None and asset.media_type is MediaType.VIDEO:
+                    return ref
+        return None
+
+    def _resolve_delivery_token(
+        self, token: str, *, scope_id: str, result_sets: Sequence[object] = ()
+    ) -> tuple[object | None, str]:
+        """优先走本回合登记表；没有读取器时按本轮结果集条目兜底。"""
+        if self._reads is not None:
+            detail = getattr(self._reads, "resolve_deliverable_detail", None)
+            if detail is not None:
+                ref, reason = detail(token, scope_id=scope_id)
+                if ref is not None:
+                    return ref, ""
+                reason = reason or "unknown_handle"
+            else:
+                ref = self._reads.resolve_deliverable(token, scope_id=scope_id)
+                if ref is not None:
+                    return ref, ""
+                reason = "unknown_handle"
+            # 读取器只认通过它登记的条目；测试/旧装配可能直接写结果集仓储。
+            # 歧义/冲突不能被「按结果集顺序找第一个」消解，只有确实没登记时才兜底；
+            # 裸句柄同时存在于多个集合时也不猜。
+            if reason not in {"unknown_handle", "unseen_object"}:
+                return None, reason
+            if ":" not in token and len(result_sets) > 1:
+                return None, reason
+            ref = self._ref_from_result_sets(token, result_sets, scope_id=scope_id)
+            if ref is not None:
+                return ref, ""
+            return None, reason
+        ref = self._ref_from_result_sets(token, result_sets, scope_id=scope_id)
+        return (ref, "") if ref is not None else (None, "unseen_object")
+
+    def _ref_from_result_sets(
+        self, token: str, result_sets: Sequence[object], *, scope_id: str
+    ) -> object | None:
+        text = str(token or "").strip()
+        if not text:
+            return None
+        target_sets = result_sets
+        handle = text
+        if ":" in text:
+            prefix, _, suffix = text.partition(":")
+            matched = [item for item in result_sets if getattr(item, "id", None) == prefix]
+            if matched:
+                target_sets = matched
+                handle = suffix
+        for result_set in target_sets:
+            if getattr(result_set, "scope_id", scope_id) != scope_id:
+                continue
+            resolve = getattr(result_set, "resolve_object", None)
+            entry = resolve(handle) if resolve is not None else None
+            if entry is None:
+                # object_id 形选择（read_memory 的 token）不是结果集句柄。
+                objects = getattr(result_set, "objects", None)
+                for candidate in objects() if objects is not None else ():
+                    if handle in {
+                        getattr(candidate, "object_id", ""),
+                        getattr(candidate, "asset_id", ""),
+                    }:
+                        entry = candidate
+                        break
+            if entry is None:
+                continue
+            if getattr(entry, "stale", False):
+                return None
+            if self._reads is not None:
+                ref_for_entry = getattr(self._reads, "ref_for_entry", None)
+                if ref_for_entry is not None:
+                    return ref_for_entry(entry, scope_id=scope_id)
+            return None
+        return None
 
     @staticmethod
     def _dedupe_video_roots(items: Sequence[Attachment]) -> list[Attachment]:

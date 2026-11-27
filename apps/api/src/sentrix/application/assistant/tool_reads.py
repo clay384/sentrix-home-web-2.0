@@ -406,6 +406,114 @@ class MemoryReadTools:
             self._ambiguous.add(token)
             self._handles.pop(token, None)
 
+    def _register_video_content(
+        self, content: Mapping[str, object], *, scope_id: str
+    ) -> list[dict[str, object]]:
+        """登记工具这次真正展示给模型的视频成员/组/场景/帧。
+
+        搜索的资产载荷与 read_memory 的视频载荷里都带 ``groups[*].ref``、
+        ``frames[*].ref``、``source_refs``；旧实现只登记顶层命中与 ``members``，
+        于是模型照着这些 ref 选组时得到 ``unseen_object``——「看得到却交不了」。
+        这里只登记载荷里实际出现的引用，不做全 scope 放行。
+        """
+        tokens: list[dict[str, object]] = []
+        seen: set[str] = set()
+
+        def add(ref: MemoryObjectRef) -> None:
+            if ref.object_id in seen or ref.stale:
+                return
+            seen.add(ref.object_id)
+            self._register(ref.object_id, ref, result_set_id=None)
+            tokens.append(self._ref_token(ref))
+
+        def visit(row: object) -> None:
+            if not isinstance(row, Mapping):
+                return
+            raw_ref = row.get("ref")
+            if isinstance(raw_ref, Mapping):
+                ref = self._ref_from_payload(raw_ref, scope_id)
+                if ref is not None:
+                    add(ref)
+                    if isinstance(row, dict):
+                        row.setdefault("delivery_ref", ref.object_id)
+                return
+            object_id = str(row.get("object_id") or "").strip()
+            source_kind = str(row.get("source_kind") or "").strip()
+            if not object_id or not source_kind:
+                return
+            view = self._video_view_for(
+                object_id,
+                source_kind,
+                scope_id=scope_id,
+                root_id=str(row.get("root_asset_id") or ""),
+            )
+            if view is None or view.ref.stale:
+                return
+            add(view.ref)
+            if isinstance(row, dict):
+                row.setdefault("delivery_ref", view.ref.object_id)
+
+        for key in ("ref", "root_ref", "source_video"):
+            visit(content.get(key))
+        for key in ("members", "frames", "groups", "events", "source_refs", "scenes"):
+            rows = content.get(key)
+            if isinstance(rows, (list, tuple)):
+                for row in rows:
+                    visit(row)
+        root_id = str(content.get("video_id") or content.get("root_asset_id") or "")
+        root_token = self._register_video_root(root_id, scope_id=scope_id)
+        if root_token is not None and not any(
+            item.get("source") == "root_video"
+            and item.get("object_id") == root_token.get("object_id")
+            for item in tokens
+        ):
+            tokens.append(root_token)
+            seen.add(str(root_token.get("object_id") or ""))
+        return tokens
+
+    def _video_view_for(
+        self, object_id: str, source_kind: str, *, scope_id: str, root_id: str = ""
+    ):
+        views = self._views
+        if views is None:
+            return None
+        try:
+            if source_kind == VIDEO_GROUP:
+                return views.video_group(object_id, scope_id=scope_id, video_id=root_id)
+            if source_kind == VIDEO_SCENE:
+                return views.video_scene(object_id, scope_id=scope_id)
+            if source_kind == VIDEO_KEYFRAME:
+                return views.video_frame(object_id, scope_id=scope_id)
+            if source_kind == VIDEO_ASSET:
+                return views.video_asset(object_id, scope_id=scope_id)
+        except Exception as error:  # noqa: BLE001 - 预览补引用不能吞掉内容
+            log.warning("video member registration failed for %s: %s", object_id, error)
+        return None
+
+    def _register_video_root(
+        self, video_id: str, *, scope_id: str
+    ) -> dict[str, object] | None:
+        """登记工具这次真正展示过的父视频，供有效帧/组/场景题交付原片。
+
+        只登记视图里真实存在、同 scope、未失效的视频；不做任意 asset_id 放行。
+        """
+        text = str(video_id or "").strip()
+        views = self._views
+        if not text or views is None:
+            return None
+        getter = getattr(views, "video_asset", None)
+        if getter is None:
+            return None
+        try:
+            view = getter(text, scope_id=scope_id)
+        except Exception as error:  # noqa: BLE001 - 预览补父引用不能吞掉检索结果
+            log.warning("video root registration failed for %s: %s", text, error)
+            return None
+        if view is None or view.ref.scope_id != scope_id or view.ref.stale:
+            return None
+        self._register(text, view.ref, result_set_id=None)
+        return {**self._ref_token(view.ref), "source": "root_video"}
+
     #: 搜索预览不把整份事件正文/全部成员塞进首次上下文；完整内容由 read_memory 返回。
     _EVENT_PREVIEW_LIST = 4
     _EVENT_PREVIEW_TEXT = 300
@@ -570,18 +678,27 @@ class MemoryReadTools:
         objects = []
         for entry, hit in zip(result_set.entries, result.hits, strict=False):
             content = self._preview_content(hit)
+            root_ref: dict[str, object] | None = None
             if hit.ref.resolved_source_kind in VIDEO_SOURCE_KINDS:
                 content = self._video_result_content(
                     hit, scope_id=result_set.scope_id, fallback=content
                 )
+                tokens = self._register_video_content(content, scope_id=result_set.scope_id)
+                root_id = entry.root_asset_id or str(content.get("video_id") or "")
+                root_ref = next(
+                    (item for item in tokens if item.get("object_id") == root_id), None
+                )
+            delivery_ref = f"{result_set.id}:{entry.handle}"
             objects.append(
                 {
                     "handle": entry.handle,
-                    "ref_token": f"{result_set.id}:{entry.handle}",
+                    "ref_token": delivery_ref,
+                    "delivery_ref": delivery_ref,
                     "object_kind": entry.object_kind,
                     "object_id": entry.object_id,
                     "source_kind": entry.source_kind,
                     "root_asset_id": entry.root_asset_id,
+                    "root_video_ref": root_ref,
                     "stale": entry.stale,
                     "stale_reason": entry.stale_reason,
                     "score": round(float(hit.score), 6),
@@ -604,8 +721,9 @@ class MemoryReadTools:
                 "视频事件（组/场景）带与图片事件同构的 title/summary/members/content_items，"
                 "视频关键帧带 root、源片秒数与观察字段；视频原生正文完整返回，"
                 "content_complete=false 时请用 read_memory 按 relation/fields 读取，不静默截断。"
-                "交付/inspect/read 使用 ref_token 以避免跨结果集同名句柄歧义；"
-                "事件对象的 content.members[*].ref 可直接用于 read/inspect/final。"
+                "交付时把 delivery_ref 字符串直接填进 final_answer.selected_object_handles；"
+                "inspect/read 也使用 ref_token/delivery_ref，以避免跨结果集同名句柄歧义。"
+                "视频事件的 root_video_ref 是已登记的父视频，可直接交付原片；"
                 "事件成员不等同于已交付图片。"
             ),
         }
@@ -662,17 +780,51 @@ class MemoryReadTools:
 
     def resolve_deliverable(self, token: str, *, scope_id: str) -> MemoryObjectRef | None:
         """交付/引用只接受本回合实际返回或读取过的对象，不做全 scope 直接 ID 放行。"""
+        return self.resolve_deliverable_detail(token, scope_id=scope_id)[0]
+
+    def resolve_deliverable_detail(
+        self, token: str, *, scope_id: str
+    ) -> tuple[MemoryObjectRef | None, str]:
+        """与 ``resolve_deliverable`` 相同，但把失败原因带出来。
+
+        调用方需要区分「没见过」「跨 scope」「同名歧义」「已失效」，不能全部压成
+        ``None``；否则非空选择最终只剩一句 ``bad_handle``。
+        """
         text = str(token or "").strip()
-        if not text or text in self._ambiguous:
-            return None
+        if not text:
+            return None, "missing_reference"
         if ":" in text:
             prefix, _, handle = text.partition(":")
             if prefix in self._turn_result_sets:
                 result_set = self._result_sets.get(prefix)
-                if result_set is not None and result_set.scope_id == scope_id:
-                    entry = result_set.resolve_object(handle)
-                    return self._entry_ref(entry, scope_id) if entry is not None else None
-        return self._handles.get(text) or self._refs.get(text)
+                if result_set is None:
+                    return None, "unknown_result_set"
+                if result_set.scope_id != scope_id:
+                    return None, "cross_scope"
+                entry = result_set.resolve_object(handle)
+                if entry is None:
+                    return None, "unknown_handle"
+                if entry.stale:
+                    return None, "stale_reference"
+                ref = self._entry_ref(entry, scope_id)
+                return (ref, "") if ref is not None else (None, "invalid_reference")
+            if prefix.startswith("rs_"):
+                return None, "unknown_result_set"
+            # 视频组/场景的对象 ID 自带冒号；继续按已登记对象查。
+        if text in self._ambiguous:
+            return None, "ambiguous_reference"
+        ref = self._handles.get(text) or self._refs.get(text)
+        if ref is None:
+            return None, "unseen_object"
+        if ref.scope_id and ref.scope_id != scope_id:
+            return None, "cross_scope"
+        if ref.stale:
+            return None, "stale_reference"
+        return ref, ""
+
+    def ref_for_entry(self, entry: ResultSetEntry, *, scope_id: str) -> MemoryObjectRef | None:
+        """结果集条目的类型化引用；交付兜底路径不再自己拼 ref。"""
+        return self._entry_ref(entry, scope_id)
 
     def label_ref(self, ref: MemoryObjectRef, *, scope_id: str) -> str:
         if ref.is_event:
@@ -859,6 +1011,18 @@ class MemoryReadTools:
                     continue
                 self._register(ref.object_id, ref, result_set_id=None)
                 tokens.append(self._ref_token(ref))
+        source_kind = str(payload.get("source_kind") or "")
+        if source_kind in VIDEO_SOURCE_KINDS:
+            known = {str(item.get("object_id") or "") for item in tokens}
+            for token in self._register_video_content(payload, scope_id=scope_id):
+                object_id = str(token.get("object_id") or "")
+                if object_id and object_id not in known:
+                    known.add(object_id)
+                    tokens.append(token)
+                elif token.get("source") == "root_video":
+                    for existing in tokens:
+                        if existing.get("object_id") == object_id:
+                            existing["source"] = "root_video"
         return tokens
 
     @staticmethod
@@ -875,6 +1039,7 @@ class MemoryReadTools:
     def _ref_token(ref: MemoryObjectRef) -> dict[str, object]:
         return {
             "token": ref.object_id,
+            "delivery_ref": ref.object_id,
             "object_kind": ref.object_kind.value,
             "object_id": ref.object_id,
             "stale": ref.stale,
