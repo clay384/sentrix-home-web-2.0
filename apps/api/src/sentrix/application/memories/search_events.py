@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from sentrix.domain.memories.events import EventDocument, EventDocumentMember
-from sentrix.domain.memories.ports import EventDocumentRepository
+from sentrix.domain.memories.ports import EventDocumentRepository, EventRepository
 from sentrix.domain.retrieval import scheme
 from sentrix.domain.retrieval.ports import (
     TextEmbedder,
@@ -93,11 +93,24 @@ class SearchEventDocuments:
         embedder: TextEmbedder | None = None,
         index: VectorIndex | None = None,
         vectors: VectorRepository | None = None,
+        events: EventRepository | None = None,
     ) -> None:
         self._documents = documents
         self._embedder = embedder
         self._index = index
         self._vectors = vectors
+        self._events = events
+
+    def _is_image_event(self, event_id: str) -> bool:
+        """图片事件文档只能对应非 ``video_scene`` 事件。
+
+        视频场景也会发布事件文档，但它必须走 ``video_scene``/``video_group`` 的视频
+        读取链路；让它出现在图片事件榜会把占位场景摘要当成图片事件交付。
+        """
+        if self._events is None:
+            return True
+        record = self._events.get(event_id)
+        return record is None or record.source_type != "video_scene"
 
     def execute(
         self,
@@ -312,6 +325,8 @@ class SearchEventDocuments:
         for event_id in event_ids:
             document = documents.get(event_id)
             if document is None:
+                continue
+            if not self._is_image_event(event_id):
                 continue
             lexical = lex.get(event_id)
             ranks = {

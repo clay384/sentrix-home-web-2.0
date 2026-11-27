@@ -500,6 +500,8 @@ class SearchMemories:
         )
         hits: list[SearchHit] = []
         for result in outcome.results:
+            if not self._is_image_event(result.event_id):
+                continue
             view = self._views.event(result.event_id, scope_id=scope_id)
             if view is None or not self._event_passes(compiled, view):
                 continue
@@ -564,6 +566,8 @@ class SearchMemories:
             return self._invalid_continuation(compiled, error)
         views: list[EventReadView] = []
         for document in self._compiler.scope_events(scope_id):
+            if not self._is_image_event(document.event_id):
+                continue
             if compiled.eligible_events is not None and document.event_id not in compiled.eligible_events:
                 continue
             view = self._views.event(document.event_id, scope_id=scope_id)
@@ -641,6 +645,8 @@ class SearchMemories:
         observations = self._observations.get_many(observation_ids) if observation_ids else {}
         hits: list[SearchHit] = []
         for document in documents:
+            if not self._is_image_event(document.event_id):
+                continue
             if compiled.eligible_events is not None and document.event_id not in compiled.eligible_events:
                 continue
             allowed = (
@@ -986,6 +992,8 @@ class SearchMemories:
                 for item in outcome.channels
             )
             for result in outcome.results:
+                if not self._is_image_event(result.event_id):
+                    continue
                 view = self._views.event(result.event_id, scope_id=scope_id)
                 if view is None or not self._event_passes(compiled, view):
                     continue
@@ -1118,6 +1126,18 @@ class SearchMemories:
         return self._merge_video_fixed(compiled, scope_id=scope_id, mode="condition", event=True)
 
     # ---- 判定辅助 ---------------------------------------------------------
+
+    def _is_image_event(self, event_id: str) -> bool:
+        """图片事件路径只能返回非 ``video_scene`` 事件。
+
+        视频场景也会发布事件文档，但它必须由 group/scene 的视频读取链路交付；
+        让它进入图片事件榜会用占位场景摘要冒充事件正文，并让附件 source_kind 变成
+        ``image_event_document``。
+        """
+        if self._event_repository is None:
+            return True
+        record = self._event_repository.get(event_id)
+        return record is None or record.source_type != "video_scene"
 
     def _asset_passes(self, compiled: CompiledQuery, view) -> bool:
         request = compiled.request
@@ -1252,6 +1272,8 @@ class SearchMemories:
             mapping = self._event_repository.events_for_observations([item.id for item in effective])
             for event_ids in mapping.values():
                 for event_id in event_ids:
+                    if not self._is_image_event(event_id):
+                        continue
                     ranks.setdefault(event_id, rank)
         return ranks
 

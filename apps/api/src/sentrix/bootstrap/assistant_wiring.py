@@ -178,6 +178,7 @@ def build_run_turn(container: Container, *, reasoning: bool = False) -> RunTurn:
             # 事件文档向量写在 ``memory_vectors``（IndexEventDocument 的写入目标）；
             # 接 ``text_vector_repository`` 会让这一路永远查不到。
             vectors=container.vector_repository,
+            events=container.event_repository,
         ),
         views=views,
         versions=container.scope_versions,

@@ -325,6 +325,7 @@ def search_events(
         embedder=container.text_embedder,
         index=container.vector_index,
         vectors=container.vector_repository,
+        events=container.event_repository,
     ).execute(query=q, scope_id=scope_id, limit=limit)
     items: list[EventSearchHit] = []
     for result in results:

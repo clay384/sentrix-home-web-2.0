@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from sentrix.application.assistant.read_memory import ReadMemory, ReadMemoryRequest
+from sentrix.application.memories.search_events import SearchEventDocuments
 from sentrix.application.retrieval.compile_memory_query import CompiledQuery
 from sentrix.application.retrieval.retrieve_evidence import EvidenceHit, EvidenceResult
 from sentrix.application.retrieval.search_memories import SearchMemories
@@ -25,6 +27,7 @@ from sentrix.application.retrieval.search_video_memories import (
 )
 from sentrix.domain.media.memory_refs import (
     IMAGE_ASSET,
+    IMAGE_EVENT_DOCUMENT,
     VIDEO_ASSET,
     VIDEO_GROUP,
     VIDEO_KEYFRAME,
@@ -211,6 +214,7 @@ def _compiled(
     *,
     media: tuple[MediaType, ...],
     eligible_assets: frozenset[str] | None = None,
+    eligible_events: frozenset[str] | None = frozenset(),
     video_roots: frozenset[str] | None = None,
     video_groups: frozenset[str] | None = None,
     segment_witnesses=None,
@@ -221,7 +225,7 @@ def _compiled(
         has_content=bool(request.query.strip()),
         media=media,
         eligible_assets=eligible_assets,
-        eligible_events=frozenset(),
+        eligible_events=eligible_events,
         video_roots=video_roots,
         video_groups=video_groups,
         segment_witnesses=segment_witnesses or {},
@@ -534,6 +538,269 @@ def test_image_only_rejects_derived_video_sources() -> None:
     )
     assert searcher._asset_passes(compiled, keyframe) is False
     assert searcher._asset_passes(compiled, video) is False
+
+
+class _EventTypeRepo:
+    def __init__(self, types):
+        self._types = types
+
+    def get(self, event_id):
+        if event_id not in self._types:
+            return None
+        return SimpleNamespace(source_type=self._types[event_id])
+
+    def events_for_observations(self, observation_ids):
+        return {}
+
+
+class _EventDocRepo:
+    def __init__(self, documents, hits):
+        self._documents = documents
+        self._hits = hits
+
+    def search_terms(self, text, *, scope_id, limit, eligible_event_ids=None):
+        return tuple(self._hits)
+
+    def canonical_event_id(self, event_id):
+        return event_id, ""
+
+    def active_for_events(self, event_ids):
+        return {eid: self._documents[eid] for eid in event_ids if eid in self._documents}
+
+    def count_active(self, scope_id):
+        return len(self._documents)
+
+
+def _event_document(event_id: str, *, title: str, short: str = "", summary: str = ""):
+    return SimpleNamespace(
+        id=f"doc_{event_id}",
+        event_id=event_id,
+        revision=1,
+        title=title,
+        short_summary=short,
+        summary=summary,
+        content_items=(),
+        participants=(),
+        members=(),
+        place=SimpleNamespace(physical_locations=(), admin_district="", scene=()),
+    )
+
+
+def _image_event_view():
+    ref = MemoryObjectRef(
+        object_kind=ObjectKind.EVENT,
+        scope_id=SCOPE,
+        object_id="evt_img",
+        document_id="doc_evt_img",
+        document_revision=1,
+        source_kind=IMAGE_EVENT_DOCUMENT,
+        read_fingerprint="",
+    )
+    return SimpleNamespace(
+        ref=ref,
+        title="海边婚礼",
+        event_type="wedding",
+        summary="海边婚礼正文",
+        short_summary="海边",
+        summary_state="ready",
+        summary_source="event_summary",
+        stale_reason="",
+        content_items=(),
+        members=(),
+        people=(),
+        time=SimpleNamespace(
+            capture_start=None,
+            capture_end=None,
+            precision="unknown",
+            occurrence_time=None,
+            occurrence_time_state="unknown",
+            display_time="",
+        ),
+        place=SimpleNamespace(
+            display_place="",
+            physical_locations=(),
+            scene=(),
+            admin_district="",
+            conflict=False,
+        ),
+        coverage=SimpleNamespace(included_members=0, excluded_members=0),
+    )
+
+
+class _EventViews:
+    def __init__(self):
+        self._image = _image_event_view()
+
+    def event(self, event_id, *, scope_id):
+        if event_id == "evt_scene":
+            raise AssertionError("video_scene 不得进入图片事件读取路径")
+        return self._image
+
+
+class _EventCompiler:
+    def __init__(self, documents):
+        self._documents = documents
+        self.aliases = SimpleNamespace()
+
+    def scope_events(self, scope_id):
+        return tuple(self._documents)
+
+
+def test_semantic_image_event_search_excludes_video_scene_documents() -> None:
+    documents = {
+        "evt_scene": _event_document("evt_scene", title="海边场景"),
+        "evt_img": _event_document("evt_img", title="海边婚礼"),
+    }
+    hits = [
+        SimpleNamespace(
+            event_id="evt_scene",
+            score=3.0,
+            matched_fields=("summary",),
+            evidence_refs=(),
+            content_observation_ids=(),
+        ),
+        SimpleNamespace(
+            event_id="evt_img",
+            score=2.0,
+            matched_fields=("summary",),
+            evidence_refs=(),
+            content_observation_ids=(),
+        ),
+    ]
+    search = SearchEventDocuments(
+        documents=_EventDocRepo(documents, hits),
+        events=_EventTypeRepo({"evt_scene": "video_scene", "evt_img": ""}),
+    )
+
+    outcome = search.search(query="海边", scope_id=SCOPE, limit=10)
+
+    assert [result.event_id for result in outcome.results] == ["evt_img"]
+
+
+def test_image_event_exact_and_condition_skip_video_scene_documents() -> None:
+    documents = [
+        _event_document("evt_scene", title="海边场景"),
+        _event_document("evt_img", title="海边婚礼", short="海边"),
+    ]
+    searcher = SearchMemories(
+        retrieval=None,
+        lexical=None,
+        observations=None,
+        events=_EventTypeRepo({"evt_scene": "video_scene", "evt_img": ""}),
+        event_search=None,
+        views=_EventViews(),
+        versions=_Versions(),
+        compiler=_EventCompiler(documents),
+        assets=None,
+        video=None,
+    )
+    exact_request = SearchRequest(
+        query="海边", modalities=("image",), match=MatchMode.EXACT
+    )
+    exact = searcher._exact_events(
+        _compiled(exact_request, media=(MediaType.IMAGE,), eligible_events=None),
+        scope_id=SCOPE,
+    )
+    assert [hit.ref.object_id for hit in exact.hits] == ["evt_img"]
+
+    condition_request = SearchRequest(query="", filters=SearchFilters(media_types=("image",)))
+    condition = searcher._condition_events(
+        _compiled(condition_request, media=(MediaType.IMAGE,), eligible_events=None),
+        scope_id=SCOPE,
+    )
+    assert [hit.ref.object_id for hit in condition.hits] == ["evt_img"]
+
+
+class _SceneReadViews:
+    def __init__(self):
+        self.scene = SimpleNamespace(
+            ref=_ref(
+                ObjectKind.EVENT,
+                "evt_scene",
+                VIDEO_SCENE,
+                root="v1",
+                locator={"video_id": "v1", "scene_id": "evt_scene"},
+            ),
+            video_id="v1",
+            scene_id="evt_scene",
+            scene_index=1,
+            title="视频场景 1",
+            summary="视频场景 · 0.0s~0.7s",
+            event_type="视频场景",
+            frames=(),
+            group_ids=("v1:group:1",),
+            segment_ids=(),
+            segments=(),
+            occurrences=(),
+            native={},
+            read_fingerprint="fp-scene",
+            group_captions=(
+                SimpleNamespace(
+                    group_id="v1:group:1",
+                    group_index=1,
+                    caption="海边散步",
+                    short_caption="海边",
+                    ocr_text="",
+                    first_frame_sec=0.0,
+                    last_frame_sec=4.0,
+                ),
+            ),
+            content_items=(),
+            stale_reason="",
+            time=SimpleNamespace(
+                captured_at=datetime(2026, 1, 1, 12, 0, 0),
+                recorded_at=None,
+                relative_start_sec=0.0,
+                relative_end_sec=0.7,
+                event_time_start=None,
+                event_time_end=None,
+                basis="source_video_seconds",
+            ),
+            place=SimpleNamespace(
+                resolved_place="三亚",
+                captured_location="",
+                scene_place="",
+                precision="city",
+                inherited_gps=False,
+            ),
+        )
+
+    def event_source_kind(self, event_id):
+        return VIDEO_SCENE
+
+    def video_scene(self, scene_id, *, scope_id):
+        return self.scene if scene_id == "evt_scene" else None
+
+
+def test_read_memory_routes_mislabeled_video_scene_ref_to_scene() -> None:
+    views = _SceneReadViews()
+    mislabeled = MemoryObjectRef(
+        object_kind=ObjectKind.EVENT,
+        scope_id=SCOPE,
+        object_id="evt_scene",
+        document_id="doc_evt_scene",
+        document_revision=1,
+        source_kind=IMAGE_EVENT_DOCUMENT,
+        read_fingerprint="",
+    )
+
+    result = ReadMemory(views=views).execute(  # type: ignore[arg-type]
+        ReadMemoryRequest(
+            object_kind=ObjectKind.EVENT,
+            object_id="evt_scene",
+            scope_id=SCOPE,
+            handle_ref=mislabeled,
+        )
+    )
+
+    assert result.ok, result.reason
+    payload = dict(result.payload)
+    assert payload["source_kind"] == VIDEO_SCENE
+    assert payload["video_id"] == "v1"
+    assert payload["title"] == "海边"
+    assert payload["summary"] == "海边散步"
+    assert payload["time"]["relative_start_sec"] == 0.0
+    assert payload["ref"]["source_kind"] == VIDEO_SCENE
 
 
 class _MixedRetrieval:

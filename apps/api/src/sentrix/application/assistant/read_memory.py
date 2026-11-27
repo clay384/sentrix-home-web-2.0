@@ -27,6 +27,7 @@ from sentrix.application.memories.read_memory_view import (
     VideoSceneView,
 )
 from sentrix.domain.media.memory_refs import (
+    IMAGE_EVENT_DOCUMENT,
     VIDEO_ASSET,
     VIDEO_GROUP,
     VIDEO_KEYFRAME,
@@ -554,9 +555,18 @@ class ReadMemory:
 
     def _event_source_kind(self, request: ReadMemoryRequest) -> str:
         ref = request.handle_ref
-        if ref is not None and ref.object_kind is ObjectKind.EVENT:
-            return ref.resolved_source_kind
-        return self._views.event_source_kind(request.object_id)
+        declared = ref.resolved_source_kind if ref is not None and ref.object_kind is ObjectKind.EVENT else ""
+        if declared in {VIDEO_GROUP, VIDEO_SCENE}:
+            return declared
+        # 历史/错误引用可能把 video_scene 事件标成 image_event_document；以当前权威
+        # 来源复核，不能因为 ref 自带 source_kind 就把它当图片事件文档读取。
+        resolver = getattr(self._views, "event_source_kind", None)
+        actual = resolver(request.object_id) if resolver is not None else declared
+        if declared == "" and actual in {VIDEO_GROUP, VIDEO_SCENE, IMAGE_EVENT_DOCUMENT}:
+            return actual
+        if declared == IMAGE_EVENT_DOCUMENT and actual in {VIDEO_GROUP, VIDEO_SCENE}:
+            return actual
+        return declared or actual or IMAGE_EVENT_DOCUMENT
 
     def _asset_source_kind(self, request: ReadMemoryRequest) -> str:
         ref = request.handle_ref
