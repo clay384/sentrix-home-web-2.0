@@ -1,14 +1,15 @@
 """统一 image/video 搜索的集成断言。
 
-覆盖 P4 验收里的关键行为：事件路径零视觉调用、image-only 不混视频帧、video-only
-资产都是 root 视频、mixed 只有一条总榜、同一视频多帧不加票、``same_segment`` 需要
-真实定位范围内的片段 witness、续页令牌绑定 scope 与代际。
+覆盖 P4b 的结果契约：事件路径零视觉调用且返回与图片事件同构的组内容；资产路径
+只返回**关键帧**（同一 root 的多个关键帧不合并）；image-only 不混视频帧；
+``same_segment`` 需要真实定位范围内的片段 witness、续页令牌绑定 scope 与代际。
 
 这些用例用确定性假件构造通道与读取视图，不依赖真模型或 Qdrant。
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -31,11 +32,14 @@ from sentrix.domain.media.memory_refs import (
     ObjectKind,
 )
 from sentrix.domain.media.models import MediaType
+from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.retrieval.memory_search import (
     RANKING_PROTOCOL_VERSION,
     ChannelReport,
     ChannelStatus,
     ConditionScope,
+    MatchMode,
+    SearchFilters,
     SearchGranularity,
     SearchRequest,
     decode_continuation,
@@ -43,15 +47,162 @@ from sentrix.domain.retrieval.memory_search import (
 )
 from sentrix.domain.retrieval.models import ChannelTrace
 
+SCOPE = "s"
 
-def _ref(kind: ObjectKind, object_id: str, source_kind: str, *, root: str = "") -> MemoryObjectRef:
+
+def _ref(
+    kind: ObjectKind,
+    object_id: str,
+    source_kind: str,
+    *,
+    root: str = "",
+    locator=None,
+) -> MemoryObjectRef:
     return MemoryObjectRef(
         object_kind=kind,
-        scope_id="s",
+        scope_id=SCOPE,
         object_id=object_id,
         source_kind=source_kind,
         root_asset_id=root,
+        native_locator=dict(locator or {}),
         read_fingerprint="fp" if source_kind != IMAGE_ASSET else "",
+    )
+
+
+def _frame_ref(frame_id: str, root: str, seconds: float | None) -> MemoryObjectRef:
+    return MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id=frame_id,
+        source_kind=VIDEO_KEYFRAME,
+        root_asset_id=root,
+        native_locator={"video_id": root, "frame_id": frame_id, "timestamp_sec": seconds},
+        read_fingerprint=f"fp-{frame_id}",
+    )
+
+
+def _frame(
+    frame_id: str,
+    root: str,
+    seconds: float | None,
+    *,
+    group_id: str = "v1:group:1",
+    valid: bool = True,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        ref=_frame_ref(frame_id, root, seconds),
+        frame_id=frame_id,
+        video_id=root,
+        timestamp_sec=seconds,
+        file_name=f"{frame_id}.jpg",
+        path=f"/media/{root}/{frame_id}.jpg",
+        media_type="image",
+        status="ready" if valid else "failed",
+        content_sha256=f"sha-{frame_id}",
+        source_frame_index=None,
+        scene_index=None,
+        scene_ids=(),
+        group_ids=(group_id,),
+        occurrences=(),
+        valid=valid,
+        stale_reason="",
+    )
+
+
+def _occurrence() -> SimpleNamespace:
+    return SimpleNamespace(
+        face_instance_id="face1",
+        person_id="p1",
+        label="人物…p1",
+        name="张三",
+        identity_state="confirmed",
+        description="",
+        evidence_refs=(),
+    )
+
+
+def _group_view(
+    group_id: str = "v1:group:1",
+    frames=(),
+    *,
+    root: str = "v1",
+    caption: str = "海边散步",
+    short_caption: str = "海边",
+) -> SimpleNamespace:
+    if not frames:
+        frames = (
+            _frame("f1", root, 0.0, group_id=group_id),
+            _frame("f2", root, 2.0, group_id=group_id),
+        )
+    return SimpleNamespace(
+        ref=_ref(
+            ObjectKind.EVENT,
+            group_id,
+            VIDEO_GROUP,
+            root=root,
+            locator={"video_id": root, "group_id": group_id},
+        ),
+        video_id=root,
+        group_id=group_id,
+        group_index=1,
+        selection_group=None,
+        status="complete",
+        caption=caption,
+        short_caption=short_caption,
+        ocr_text="",
+        tags=("海边",),
+        entities=("沙滩",),
+        first_frame_sec=0.0,
+        last_frame_sec=4.0,
+        signature=(),
+        frames=tuple(frames),
+        scene_ids=(),
+        segment_ids=(),
+        segments=(),
+        occurrences=(_occurrence(),),
+        native={},
+        time=SimpleNamespace(
+            captured_at=datetime(2026, 1, 1, 12, 0, 0),
+            recorded_at=None,
+            relative_start_sec=0.0,
+            relative_end_sec=4.0,
+            event_time_start=None,
+            event_time_end=None,
+            basis="source_video_seconds",
+        ),
+        place=SimpleNamespace(
+            captured_location="",
+            resolved_place="三亚",
+            scene_place="海边",
+            precision="city",
+            inherited_gps=False,
+        ),
+        read_fingerprint="fp-group",
+        stale_reason="",
+    )
+
+
+def _asset_view(root: str = "v1", groups=()) -> SimpleNamespace:
+    groups = tuple(groups) or (_group_view(root=root),)
+    frames = tuple(frame for group in groups for frame in group.frames)
+    return SimpleNamespace(
+        ref=_ref(ObjectKind.ASSET, root, VIDEO_ASSET, root=root),
+        video_id=root,
+        native={"caption": "", "short_caption": "", "transcript": "", "ocr_text": ""},
+        status="complete",
+        audio_status="ok",
+        processing_version="v1",
+        groups=groups,
+        frames=frames,
+        segments=(),
+        scene_ids=(),
+        occurrences=(),
+        time=SimpleNamespace(captured_at=datetime(2026, 1, 1, 12, 0, 0)),
+        place=SimpleNamespace(
+            captured_location="", resolved_place="三亚", scene_place=""
+        ),
+        read_fingerprint="fp-video",
+        stale_reason="",
     )
 
 
@@ -90,18 +241,28 @@ class _Source:
 
 
 class _Views:
-    def __init__(self, group=None, asset=None):
+    """确定性读取视图：group/asset/frame 分别缓存，`asset()` 只服务图片观察。"""
+
+    def __init__(self, *, group=None, asset=None, groups=(), assets=(), frames=()):
         self._group = group
-        self._asset = asset
+        self._asset_view = asset
+        self._groups = {item.group_id: item for item in groups}
+        self._assets = {item.video_id: item for item in assets}
+        self._frames = {item.frame_id: item for item in frames}
 
     def video_group(self, group_id, *, scope_id, video_id=""):
-        return self._group
+        if self._group is not None:
+            return self._group
+        return self._groups.get(group_id)
 
     def video_asset(self, video_id, *, scope_id):
-        return self._asset
+        return self._assets.get(video_id)
+
+    def video_frame(self, frame_id, *, scope_id):
+        return self._frames.get(frame_id)
 
     def asset(self, asset_id, *, scope_id):
-        return self._asset
+        return self._asset_view
 
 
 class _Assets:
@@ -125,26 +286,8 @@ class _SpyVisual:
         raise AssertionError("event 路径不得调用视觉通道")
 
 
-def _group_view():
-    return SimpleNamespace(
-        ref=_ref(ObjectKind.EVENT, "v1:group:1", VIDEO_GROUP, root="v1"),
-        video_id="v1",
-        group_id="v1:group:1",
-        caption="海边散步",
-        short_caption="海边",
-        ocr_text="",
-        tags=(),
-        entities=(),
-        first_frame_sec=0.0,
-        last_frame_sec=4.0,
-        status="complete",
-        stale_reason="",
-        frames=(),
-        segments=(),
-    )
-
-
-def test_event_path_never_calls_visual() -> None:
+def test_event_path_never_calls_visual_and_returns_group_contract() -> None:
+    group = _group_view()
     request = SearchRequest(query="海边", modalities=("video",))
     compiled = _compiled(
         request,
@@ -159,25 +302,55 @@ def test_event_path_never_calls_visual() -> None:
                 SimpleNamespace(
                     object_id="v1:group:1",
                     root_asset_id="v1",
+                    source_kind="video_group",
                     lexical_rank=1,
                     field_type="group_caption",
+                    locator={"video_id": "v1", "group_id": "v1:group:1"},
                 )
             ]
         ),
-        views=_Views(group=_group_view()),
+        views=_Views(groups=(group,)),
         assets=_Assets({}),
         retrieval=spy,
     )
 
-    result = searcher.event_hits(compiled, scope_id="s")
+    result = searcher.event_hits(compiled, scope_id=SCOPE)
 
     assert spy.calls == 0
     assert len(result.hits) == 1
-    assert result.hits[0].ref.source_kind == VIDEO_GROUP
-    assert result.hits[0].root_asset_id == "v1"
+    hit = result.hits[0]
+    assert hit.ref.source_kind == VIDEO_GROUP
+    assert hit.ref.object_kind is ObjectKind.EVENT
+    assert hit.root_asset_id == "v1"
+    content = hit.content
+    assert content["title"] == "海边"
+    assert content["short_summary"] == "海边"
+    assert content["summary"] == "海边散步"
+    assert "视频场景" not in (
+        str(content["title"]) + str(content["summary"]) + str(content["short_summary"])
+    )
+    assert content["time"]["capture_start"].startswith("2026-01-01")
+    assert content["time"]["relative_start_sec"] == 0.0
+    assert content["time"]["relative_end_sec"] == 4.0
+    assert content["place"]["display_place"] == "三亚"
+    assert content["members"], "组内关键帧必须作为成员返回"
+    member = content["members"][0]
+    assert member["asset_id"] == "f1"
+    assert member["timestamp_sec"] == 0.0
+    assert member["ref"]["source_kind"] == VIDEO_KEYFRAME
+    assert content["participants"][0]["name"] == "张三"
+    assert "caption" in content["coverage"]["fields"]
+    assert content["source_kind"] == VIDEO_GROUP
+    assert content["root_asset_id"] == "v1"
+    assert content["locator"]["group_id"] == "v1:group:1"
+    assert "group_caption" in hit.matched_fields
 
 
-def test_video_assets_map_to_roots_and_frames_add_no_extra_vote() -> None:
+def test_asset_hits_return_keyframes_and_keep_multiple_per_root() -> None:
+    frame1 = _frame("f1", "v1", 0.0)
+    frame2 = _frame("f2", "v1", 2.0)
+    group = _group_view(frames=(frame1, frame2))
+    video_view = _asset_view("v1", (group,))
     request = SearchRequest(query="海边", modalities=("video",))
     compiled = _compiled(
         request,
@@ -185,22 +358,10 @@ def test_video_assets_map_to_roots_and_frames_add_no_extra_vote() -> None:
         eligible_assets=frozenset({"v1"}),
         video_roots=frozenset({"v1"}),
     )
-    video_ref = _ref(ObjectKind.ASSET, "v1", VIDEO_ASSET, root="v1")
-    video_view = SimpleNamespace(
-        ref=video_ref,
-        video_id="v1",
-        status="complete",
-        audio_status="ok",
-        native={"caption": "", "short_caption": "", "transcript": ""},
-        groups=(),
-        segments=(),
-        stale_reason="",
-        time=SimpleNamespace(captured_at=None),
-    )
     visual = SimpleNamespace(
         hits=[
-            SimpleNamespace(asset_id="f1", channels={"visual_ann": 1}, raw_scores={}),
-            SimpleNamespace(asset_id="f2", channels={"visual_ann": 2}, raw_scores={}),
+            SimpleNamespace(asset_id="f1", channels={"visual_ann": 2}, raw_scores={}),
+            SimpleNamespace(asset_id="f2", channels={"visual_ann": 1}, raw_scores={}),
             SimpleNamespace(asset_id="v1", channels={"visual_ann": 5}, raw_scores={}),
             SimpleNamespace(asset_id="img", channels={"visual_ann": 1}, raw_scores={}),
         ],
@@ -211,10 +372,14 @@ def test_video_assets_map_to_roots_and_frames_add_no_extra_vote() -> None:
     assets = _Assets(
         {
             "f1": SimpleNamespace(
-                media_type=MediaType.IMAGE, parent_asset_id="v1", derived_kind="video_keyframe"
+                media_type=MediaType.IMAGE,
+                parent_asset_id="v1",
+                derived_kind=KEYFRAME_DERIVED_KIND,
             ),
             "f2": SimpleNamespace(
-                media_type=MediaType.IMAGE, parent_asset_id="v1", derived_kind="video_keyframe"
+                media_type=MediaType.IMAGE,
+                parent_asset_id="v1",
+                derived_kind=KEYFRAME_DERIVED_KIND,
             ),
             "v1": SimpleNamespace(
                 media_type=MediaType.VIDEO, parent_asset_id=None, derived_kind=None
@@ -228,27 +393,114 @@ def test_video_assets_map_to_roots_and_frames_add_no_extra_vote() -> None:
         source_search=_Source(
             [
                 SimpleNamespace(
+                    object_id="v1:group:1",
+                    root_asset_id="v1",
+                    source_kind="video_group",
+                    lexical_rank=3,
+                    field_type="group_caption",
+                    locator={"video_id": "v1", "group_id": "v1:group:1"},
+                ),
+                SimpleNamespace(
                     object_id="v1",
                     root_asset_id="v1",
+                    source_kind="video_asset",
                     lexical_rank=4,
-                    field_type="segment_transcript",
-                )
+                    field_type="video_caption",
+                    locator={"video_id": "v1", "record_id": "v1"},
+                ),
             ]
         ),
-        views=_Views(asset=video_view),
+        views=_Views(groups=(group,), assets=(video_view,), frames=(frame1, frame2)),
         assets=assets,
         retrieval=SimpleNamespace(execute=lambda request: visual),
     )
 
-    result = searcher.asset_hits(compiled, scope_id="s")
+    result = searcher.asset_hits(compiled, scope_id=SCOPE)
 
-    assert len(result.hits) == 1, "帧与整片必须归并成一个 root 候选"
+    assert len(result.hits) == 2, "同一 root 的多个关键帧不能被压成一个 root 候选"
+    by_id = {hit.ref.object_id: hit for hit in result.hits}
+    assert set(by_id) == {"f1", "f2"}
+    assert all(hit.ref.source_kind == VIDEO_KEYFRAME for hit in result.hits)
+    assert all(hit.ref.object_kind is ObjectKind.ASSET for hit in result.hits)
+    assert all(hit.root_asset_id == "v1" for hit in result.hits)
+    for hit in result.hits:
+        content = hit.content
+        assert content["source_kind"] == VIDEO_KEYFRAME
+        assert content["root_asset_id"] == "v1"
+        assert content["source_timestamp_sec"] is not None
+        assert content["file_name"]
+        assert content["path"]
+        assert any(ref.resolved_source_kind == VIDEO_GROUP for ref in hit.related)
+        assert any(
+            ref.object_id == "v1" and ref.resolved_source_kind == VIDEO_ASSET
+            for ref in hit.related
+        )
+    # 组文本命中代表帧 f1；root 级文本也映射到 f1 但不额外加票。
+    assert by_id["f1"].channels["lexical"] == 3
+    # 多帧命中只取最好的视觉名次。
+    assert by_id["f1"].channels["visual_ann"] == 2
+    assert by_id["f2"].channels["visual_ann"] == 1
+    assert by_id["f1"].match_location == "group"
+
+
+def test_exact_asset_hits_map_matched_groups_to_keyframes() -> None:
+    frame1 = _frame("f1", "v1", 0.0, group_id="v1:group:1")
+    frame2 = _frame("f2", "v1", 6.0, group_id="v1:group:2")
+    group1 = _group_view("v1:group:1", (frame1,), caption="海边散步")
+    group2 = _group_view("v1:group:2", (frame2,), caption="海边日落")
+    video_view = _asset_view("v1", (group1, group2))
+    request = SearchRequest(
+        query="海边",
+        modalities=("video",),
+        granularity=SearchGranularity.ASSET,
+        match=MatchMode.EXACT,
+    )
+    compiled = _compiled(
+        request,
+        media=(MediaType.VIDEO,),
+        video_roots=frozenset({"v1"}),
+    )
+    searcher = SearchVideoMemories(
+        views=_Views(
+            groups=(group1, group2),
+            assets=(video_view,),
+            frames=(frame1, frame2),
+        ),
+        assets=_Assets({}),
+    )
+
+    result = searcher.exact_asset_hits(compiled, scope_id=SCOPE)
+
+    assert len(result.hits) == 2, "每个真实匹配组一条关键帧结果"
+    assert {hit.ref.object_id for hit in result.hits} == {"f1", "f2"}
+    assert all(hit.ref.source_kind == VIDEO_KEYFRAME for hit in result.hits)
+    assert all(hit.root_asset_id == "v1" for hit in result.hits)
+    assert all("group_caption" in hit.matched_fields for hit in result.hits)
+
+
+def test_condition_asset_hits_return_keyframe_not_root() -> None:
+    frame = _frame("f1", "v1", 0.0)
+    group = _group_view(frames=(frame,))
+    video_view = _asset_view("v1", (group,))
+    request = SearchRequest(query="", filters=SearchFilters(media_types=("video",)))
+    compiled = _compiled(
+        request,
+        media=(MediaType.VIDEO,),
+        video_roots=frozenset({"v1"}),
+    )
+    searcher = SearchVideoMemories(
+        views=_Views(groups=(group,), assets=(video_view,), frames=(frame,)),
+        assets=_Assets({}),
+    )
+
+    result = searcher.condition_asset_hits(compiled, scope_id=SCOPE)
+
+    assert len(result.hits) == 1
     hit = result.hits[0]
-    assert hit.ref.source_kind == VIDEO_ASSET
+    assert hit.ref.source_kind == VIDEO_KEYFRAME
+    assert hit.ref.object_id == "f1"
     assert hit.root_asset_id == "v1"
-    # 多帧命中只取最好的名次，不累加票数。
-    assert hit.channels["visual_ann"] == 1
-    assert hit.match_location == "frame"
+    assert hit.content["source_timestamp_sec"] == 0.0
 
 
 def test_image_only_rejects_derived_video_sources() -> None:
@@ -314,12 +566,12 @@ class _MixedVideo:
         return VideoRecallResult(
             hits=(
                 VideoCandidate(
-                    ref=_ref(ObjectKind.ASSET, "v1", VIDEO_ASSET, root="v1"),
+                    ref=_ref(ObjectKind.ASSET, "f1", VIDEO_KEYFRAME, root="v1"),
                     root_asset_id="v1",
                     score=1.0 / 61,
                     channels={"video_source_text": 1},
-                    content={"video_id": "v1"},
-                    match_location="unknown",
+                    content={"video_id": "v1", "source_timestamp_sec": 0.0},
+                    match_location="frame",
                 ),
             ),
             channels=(ChannelReport("video_source_text", ChannelStatus.OK, candidate_count=1),),
@@ -394,8 +646,13 @@ def _mixed_memories(compiled, *, image_view):
     return memories, retrieval, video
 
 
-def test_mixed_assets_return_one_ranked_list() -> None:
-    request = SearchRequest(query="海边", modalities=("image", "video"), limit=10)
+def test_mixed_assets_return_one_ranked_list_of_images_and_keyframes() -> None:
+    request = SearchRequest(
+        query="海边",
+        modalities=("image", "video"),
+        granularity=SearchGranularity.ASSET,
+        limit=10,
+    )
     compiled = _compiled(
         request,
         media=(MediaType.IMAGE, MediaType.VIDEO),
@@ -404,16 +661,24 @@ def test_mixed_assets_return_one_ranked_list() -> None:
     )
     memories, retrieval, video = _mixed_memories(compiled, image_view=_image_view())
 
-    result = memories.execute(request, scope_id="s")
+    result = memories.execute(request, scope_id=SCOPE)
 
     assert retrieval.calls == 1 and video.calls == 1
     assert len(result.hits) == 2
-    assert {hit.ref.source_kind for hit in result.hits} == {IMAGE_ASSET, VIDEO_ASSET}
+    assert {hit.ref.source_kind for hit in result.hits} == {
+        IMAGE_ASSET,
+        VIDEO_KEYFRAME,
+    }
     assert all(hit.ranking_details for hit in result.hits)
 
 
 def test_image_only_does_not_include_video_candidates() -> None:
-    request = SearchRequest(query="海边", modalities=("image",), limit=10)
+    request = SearchRequest(
+        query="海边",
+        modalities=("image",),
+        granularity=SearchGranularity.ASSET,
+        limit=10,
+    )
     compiled = _compiled(
         request,
         media=(MediaType.IMAGE,),
@@ -421,7 +686,7 @@ def test_image_only_does_not_include_video_candidates() -> None:
     )
     memories, retrieval, video = _mixed_memories(compiled, image_view=_image_view())
 
-    result = memories.execute(request, scope_id="s")
+    result = memories.execute(request, scope_id=SCOPE)
 
     assert retrieval.calls == 1
     assert video.calls == 0
