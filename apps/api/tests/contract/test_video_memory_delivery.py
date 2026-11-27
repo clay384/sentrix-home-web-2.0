@@ -323,16 +323,47 @@ def test_partial_selection_reports_both_delivery_and_rejection() -> None:
     assert outcome.observation["rejected_items"][0]["value"] == "rs1:photo_9"
 
 
-def test_non_array_selection_is_an_explicit_invalid_selection() -> None:
-    outcome = _toolbox({}, {}).deliver(
-        "rs1", {"ref_token": "rs1:photo_1"}, scope_id=SCOPE
-    )
+def test_non_object_scalar_selection_is_an_explicit_invalid_selection() -> None:
+    outcome = _toolbox({}, {}).deliver("rs1", 123, scope_id=SCOPE)
     assert not outcome.ok
     assert outcome.failure_reason == "invalid_selection"
     assert outcome.observation["delivery_status"] == "invalid_selection"
     assert outcome.observation["rejected_items"][0]["reason"] == (
-        "selected_object_handles_must_be_array"
+        "unsupported_selection_type:int"
     )
+
+
+def test_json_stringified_selection_is_expanded_to_one_object() -> None:
+    ref = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="asset_a",
+        source_kind="image_asset",
+    )
+    assets = {"asset_a": _asset("asset_a", media_type=MediaType.IMAGE, file_name="a.jpg")}
+    outcome = _toolbox({"rs1:photo_1": ref}, assets).deliver(
+        "rs1", '["rs1:photo_1"]', scope_id=SCOPE
+    )
+    assert outcome.ok
+    assert outcome.observation["delivery_status"] == "delivered"
+    assert outcome.attachments[0].asset_id == "asset_a"
+
+
+def test_single_object_and_single_string_are_one_selection() -> None:
+    ref = MemoryObjectRef(
+        object_kind=ObjectKind.ASSET,
+        scope_id=SCOPE,
+        object_id="asset_a",
+        source_kind="image_asset",
+    )
+    assets = {"asset_a": _asset("asset_a", media_type=MediaType.IMAGE, file_name="a.jpg")}
+    for raw in ({"ref_token": "rs1:photo_1"}, "rs1:photo_1"):
+        outcome = _toolbox({"rs1:photo_1": ref, "asset_a": ref}, assets).deliver(
+            "rs1", raw, scope_id=SCOPE
+        )
+        assert outcome.ok
+        assert outcome.observation["requested_count"] == 1
+        assert outcome.attachments[0].asset_id == "asset_a"
 
 
 def test_original_video_delivery_is_deduped_by_root() -> None:

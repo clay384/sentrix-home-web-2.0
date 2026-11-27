@@ -12,6 +12,7 @@ object_id 线索，交给交付层用本回合登记表解析；任何无法提�
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -67,16 +68,38 @@ class DeliverySelection:
 def normalize_delivery_selection(raw: object) -> DeliverySelection:
     """把 final 的原始参数归一化成逐项线索，不做对象解析。
 
-    ``None`` 与 ``[]`` 都是明确的「本轮不交付」；标量、未知结构、空字符串则是
-    格式错误，必须返回 ``invalid`` 而不是变成空数组。
+    ``None`` 与 ``[]`` 都是明确的「本轮不交付」。模型有时把整个数组序列化成
+    JSON 字符串（实际轨迹：``"[\\"rs_x:photo_3\\"]"``），这是可确定解析的格式问题，
+    直接展开；单个对象/字符串也按一项处理。只有 number/bool 等无法解释的标量
+    才返回 ``invalid``，绝不能把非空输入静默变成空数组。
     """
     if raw is None:
         return DeliverySelection(requested_count=0, status="none_requested")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return DeliverySelection(
+                requested_count=0,
+                status="invalid",
+                reason="empty_string",
+            )
+        try:
+            decoded = json.loads(text)
+        except (TypeError, ValueError):
+            decoded = None
+        if isinstance(decoded, (list, tuple)):
+            return normalize_delivery_selection(decoded)
+        if isinstance(decoded, Mapping):
+            return DeliverySelection(requested_count=1, items=(_normalize_item(1, decoded),))
+        # 普通字符串就是单个引用；不要因为模型少包一层数组就丢掉它。
+        return DeliverySelection(requested_count=1, items=(_normalize_item(1, text),))
+    if isinstance(raw, Mapping):
+        return DeliverySelection(requested_count=1, items=(_normalize_item(1, raw),))
     if not isinstance(raw, (list, tuple)):
         return DeliverySelection(
-            requested_count=0,
+            requested_count=1,
             status="invalid",
-            reason="selected_object_handles_must_be_array",
+            reason=f"unsupported_selection_type:{type(raw).__name__}",
         )
     if not raw:
         return DeliverySelection(requested_count=0, status="none_requested")
