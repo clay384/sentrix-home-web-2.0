@@ -7,9 +7,25 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from sentrix.application.assistant.read_memory import ReadMemory, ReadMemoryRequest
 from sentrix.application.assistant.run_turn import RunTurn, _Session
 from sentrix.application.assistant.tool_reads import MemoryReadTools
 from sentrix.application.assistant.tools import AssistantToolbox
+from sentrix.application.memories.read_memory_view import AssetReadView, EventReadView
+from sentrix.application.memories.video_memory_view import (
+    VideoAssetView,
+    VideoContentItemView,
+    VideoFrameView,
+    VideoGroupCaptionView,
+    VideoGroupView,
+    VideoObservationView,
+    VideoOccurrenceView,
+    VideoPlaceView,
+    VideoSceneView,
+    VideoTimeView,
+)
+from sentrix.domain.media.memory_refs import ReadViewStamp
+from sentrix.domain.memories.events import EventCoverage, EventPlaceProjection, EventTimeProjection
 from sentrix.domain.assistant.evidence_ledger import (
     EvidenceLedger,
     EvidenceRequirement,
@@ -282,6 +298,12 @@ def test_inspect_on_the_root_video_does_not_extract_a_frame() -> None:
     assert not outcome.ok
     assert outcome.failure_reason == "video_requires_frame"
     assert outcome.model_visible["root_ref"]["object_id"] == "video1"
+    # 原视频只给 read 入口，不精读。
+    assert outcome.observation["read_entry"] == {
+        "tool": "read_memory",
+        "object_kind": "asset",
+        "relation": "self",
+    }
     assert inspector.calls == []
 
 
@@ -375,3 +397,407 @@ def test_an_attempted_type_is_not_re_nagged() -> None:
     answer = runner._finalize_answer(session, [], "现有记录不足以确认。")
     assert answer == "现有记录不足以确认。"
     assert session.final_reminder_issued is False
+
+
+# ---- read 契约：视频事件/资产与图片同构 ------------------------------------
+
+VIDEO = "video1"
+GROUP = f"{VIDEO}:group:0"
+SCENE = "evt_scene_0"
+FRAME = "frame1"
+
+
+def _ref(object_kind: ObjectKind, object_id: str, source_kind: str, root: str = "") -> MemoryObjectRef:
+    return MemoryObjectRef(
+        object_kind=object_kind,
+        scope_id=SCOPE,
+        object_id=object_id,
+        source_kind=source_kind,
+        root_asset_id=root,
+    )
+
+
+def _video_time(start: float | None = 1.0, end: float | None = 3.0) -> VideoTimeView:
+    return VideoTimeView(
+        captured_at=NOW,
+        recorded_at=NOW,
+        relative_start_sec=start,
+        relative_end_sec=end,
+    )
+
+
+def _video_place() -> VideoPlaceView:
+    return VideoPlaceView(
+        captured_location="31.2,121.5",
+        resolved_place="青岛",
+        scene_place="海边",
+        precision="gps",
+        inherited_gps=True,
+    )
+
+
+def _observation() -> VideoObservationView:
+    return VideoObservationView(
+        id="obs_frame1",
+        revision=2,
+        active_build_id="build1",
+        source_type="vision",
+        caption="画面里在海边玩球",
+        short_caption="海边玩球",
+        detail_caption="画面里在海边玩球，远处有人",
+        ocr_text="禁止游泳",
+        tags=("海边", "排球"),
+        entities=("张三",),
+        place="青岛",
+        activity="玩球",
+        event_type="户外",
+        field_states={"caption": "present", "ocr_text": "present"},
+    )
+
+
+def _frame() -> VideoFrameView:
+    return VideoFrameView(
+        ref=_ref(ObjectKind.ASSET, FRAME, "video_keyframe", VIDEO),
+        frame_id=FRAME,
+        video_id=VIDEO,
+        timestamp_sec=1.0,
+        file_name="frame1.jpg",
+        path="/media/frame1.jpg",
+        media_type="image",
+        status="processed",
+        content_sha256="sha-frame1",
+        source_frame_index=1,
+        scene_index=0,
+        scene_ids=(SCENE,),
+        group_ids=(GROUP,),
+        occurrences=(
+            VideoOccurrenceView(
+                face_instance_id="face1",
+                person_id="p1",
+                label="candidate-1",
+                name="",
+                identity_state="candidate",
+                description="戴帽子的人",
+            ),
+        ),
+        observation=_observation(),
+    )
+
+
+def _group_view() -> VideoGroupView:
+    frame = _frame()
+    return VideoGroupView(
+        ref=_ref(ObjectKind.EVENT, GROUP, "video_group", VIDEO),
+        video_id=VIDEO,
+        group_id=GROUP,
+        group_index=0,
+        selection_group=0,
+        status="complete",
+        caption="沙滩排球 sunsetball",
+        short_caption="海边玩球",
+        ocr_text="禁止游泳",
+        tags=("海边", "排球"),
+        entities=("张三",),
+        first_frame_sec=1.0,
+        last_frame_sec=3.0,
+        signature=(("frame1", "sha-frame1", 1.0),),
+        frames=(frame,),
+        scene_ids=(SCENE,),
+        segment_ids=(),
+        segments=(),
+        occurrences=frame.occurrences,
+        native={"caption": "沙滩排球 sunsetball", "short_caption": "海边玩球"},
+        time=_video_time(),
+        place=_video_place(),
+        read_fingerprint="fp-group",
+        content_items=(
+            VideoContentItemView(
+                text="沙滩排球 sunsetball", group_id=GROUP, source="group_caption"
+            ),
+        ),
+    )
+
+
+def _scene_view() -> VideoSceneView:
+    frame = _frame()
+    group_caption = VideoGroupCaptionView(
+        group_id=GROUP,
+        group_index=0,
+        caption="沙滩排球 sunsetball",
+        short_caption="海边玩球",
+        ocr_text="禁止游泳",
+        first_frame_sec=1.0,
+        last_frame_sec=3.0,
+    )
+    return VideoSceneView(
+        ref=_ref(ObjectKind.EVENT, SCENE, "video_scene", VIDEO),
+        video_id=VIDEO,
+        scene_id=SCENE,
+        scene_index=0,
+        # 构建产物里的占位标题/摘要必须被组 caption 取代。
+        title="视频场景 0",
+        summary="视频场景 · 1.0~3.0",
+        event_type="video_scene",
+        frames=(frame,),
+        group_ids=(GROUP,),
+        segment_ids=(),
+        segments=(),
+        occurrences=frame.occurrences,
+        native={"title": "视频场景 0", "summary": "视频场景 · 1.0~3.0"},
+        time=_video_time(1.0, 3.0),
+        place=_video_place(),
+        read_fingerprint="fp-scene",
+        group_captions=(group_caption,),
+        content_items=(
+            VideoContentItemView(
+                text="沙滩排球 sunsetball", group_id=GROUP, source="group_caption"
+            ),
+        ),
+    )
+
+
+def _asset_view() -> VideoAssetView:
+    return VideoAssetView(
+        ref=_ref(ObjectKind.ASSET, VIDEO, "video_asset", VIDEO),
+        video_id=VIDEO,
+        native={"source_file": "video1.mp4", "source_path": "/media/video1.mp4"},
+        status="complete",
+        audio_status="complete",
+        processing_version="v3",
+        groups=(),
+        frames=(),
+        segments=(),
+        scene_ids=(SCENE,),
+        occurrences=(),
+        time=_video_time(None, None),
+        place=_video_place(),
+        read_fingerprint="fp-asset",
+    )
+
+
+class _Stamp:
+    content_generation = 3
+
+
+class _VideoReadViews:
+    def __init__(self) -> None:
+        self.group = _group_view()
+        self.scene = _scene_view()
+        self.frame = _frame()
+        self.asset = _asset_view()
+
+    def video_group(self, group_id: str, *, scope_id: str, video_id: str = ""):
+        return self.group if group_id == GROUP else None
+
+    def video_scene(self, scene_id: str, *, scope_id: str):
+        return self.scene if scene_id == SCENE else None
+
+    def video_frame(self, frame_id: str, *, scope_id: str):
+        return self.frame if frame_id == FRAME else None
+
+    def video_asset(self, video_id: str, *, scope_id: str):
+        return self.asset if video_id == VIDEO else None
+
+    def stamp(self, scope_id: str):
+        return _Stamp()
+
+
+def _read_event(views, view) -> dict[str, object]:
+    result = ReadMemory(views=views).execute(  # type: ignore[arg-type]
+        ReadMemoryRequest(
+            object_kind=ObjectKind.EVENT,
+            object_id=view.ref.object_id,
+            scope_id=SCOPE,
+            handle_ref=view.ref,
+        )
+    )
+    assert result.ok, result.reason
+    return dict(result.payload)
+
+
+def _read_asset(views, view) -> dict[str, object]:
+    result = ReadMemory(views=views).execute(  # type: ignore[arg-type]
+        ReadMemoryRequest(
+            object_kind=ObjectKind.ASSET,
+            object_id=view.ref.object_id,
+            scope_id=SCOPE,
+            handle_ref=view.ref,
+        )
+    )
+    assert result.ok, result.reason
+    return dict(result.payload)
+
+
+def test_video_group_read_has_image_event_fields_and_group_caption_summary() -> None:
+    views = _VideoReadViews()
+    payload = _read_event(views, views.group)
+
+    assert payload["object_kind"] == "event"
+    assert payload["source_kind"] == "video_group"
+    assert payload["title"] == "海边玩球"
+    assert payload["short_summary"] == "海边玩球"
+    assert payload["summary"] == "沙滩排球 sunsetball"
+    assert payload["time"]["relative_start_sec"] == 1.0
+    assert payload["time"]["relative_end_sec"] == 3.0
+    assert payload["time"]["absolute_start"].startswith("2026-01-01T00:00:01")
+    assert payload["place"]["resolved_place"] == "青岛"
+    assert payload["members"][0]["file_name"] == "frame1.jpg"
+    assert payload["members"][0]["timestamp_sec"] == 1.0
+    assert payload["participants"][0]["face_instance_id"] == "face1"
+    assert payload["coverage"]["included_members"] == 1
+    assert any(
+        item["text"] == "沙滩排球 sunsetball" for item in payload["content_items"]
+    )
+    # 帧观察也进入内容条目，且带真实 observation 引用。
+    assert any(item["observation_id"] == "obs_frame1" for item in payload["content_items"])
+    assert payload["source_refs"][0]["object_id"] == VIDEO
+
+
+def test_video_scene_read_uses_group_caption_and_content_items_not_placeholder() -> None:
+    views = _VideoReadViews()
+    payload = _read_event(views, views.scene)
+
+    assert payload["source_kind"] == "video_scene"
+    assert payload["title"] != "视频场景 0"
+    assert payload["title"] == "海边玩球"
+    assert payload["summary"] == "沙滩排球 sunsetball"
+    assert "视频场景" not in str(payload["summary"])
+    assert payload["group_captions"][0]["group_id"] == GROUP
+    assert payload["group_captions"][0]["caption"] == "沙滩排球 sunsetball"
+    assert payload["content_items"][0]["text"] == "沙滩排球 sunsetball"
+    assert payload["group_ids"] == [GROUP]
+
+
+def test_video_keyframe_read_aligns_with_image_asset_observation_and_seconds() -> None:
+    views = _VideoReadViews()
+    payload = _read_asset(views, views.frame)
+
+    assert payload["object_kind"] == "asset"
+    assert payload["source_kind"] == "video_keyframe"
+    assert payload["root_asset_id"] == VIDEO
+    assert payload["root_ref"]["object_id"] == VIDEO
+    assert payload["source_start_sec"] == 1.0
+    assert payload["source_end_sec"] == 1.0
+    assert payload["file_name"] == "frame1.jpg"
+    assert payload["path"] == "/media/frame1.jpg"
+    assert payload["captured_at"] == NOW.isoformat()
+    assert payload["place"]["resolved_place"] == "青岛"
+    observation = payload["observation"]
+    assert observation is not None
+    assert observation["caption"] == "画面里在海边玩球"
+    assert observation["ocr_text"] == "禁止游泳"
+    assert observation["revision"] == 2
+    assert observation["tags"] == ["海边", "排球"]
+    assert observation["entities"] == ["张三"]
+    # 与图片资产 read 的 observation 形状对齐。
+    assert set(observation) == {
+        "id",
+        "revision",
+        "active_build_id",
+        "source_type",
+        "caption",
+        "short_caption",
+        "detail_caption",
+        "ocr_text",
+        "tags",
+        "entities",
+        "place",
+        "activity",
+        "event_type",
+        "field_states",
+    }
+
+
+class _ImageReadViews:
+    def __init__(self) -> None:
+        stamp = ReadViewStamp(view_version="v", authority_fingerprint="")
+        self.event_view = EventReadView(
+            ref=_ref(ObjectKind.EVENT, "evt_img", "image_event_document"),
+            stamp=stamp,
+            title="婚礼",
+            event_type="wedding",
+            summary="婚礼正文",
+            short_summary="婚礼",
+            content_items=(),
+            members=(),
+            people=(),
+            time=EventTimeProjection(),
+            place=EventPlaceProjection(),
+            coverage=EventCoverage(),
+            dependencies={},
+            evidence_refs=(),
+        )
+        self.asset_view = AssetReadView(
+            ref=_ref(ObjectKind.ASSET, "a1", "image_asset"),
+            stamp=stamp,
+            file_name="a1.jpg",
+            media_type="image",
+            captured_at=NOW,
+            captured_location="",
+            size_bytes=1,
+            observations=(),
+            selected=None,
+            place=None,
+            occurrences=(),
+        )
+
+    def event_source_kind(self, event_id: str) -> str:
+        return "image_event_document"
+
+    def asset_source_kind(self, asset_id: str) -> str:
+        return "image_asset"
+
+    def event(self, event_id: str, *, scope_id: str):
+        return self.event_view if event_id == "evt_img" else None
+
+    def asset(self, asset_id: str, *, scope_id: str):
+        return self.asset_view if asset_id == "a1" else None
+
+
+def test_image_event_and_asset_payload_fields_are_unchanged() -> None:
+    views = _ImageReadViews()
+    event = dict(
+        ReadMemory(views=views).execute(  # type: ignore[arg-type]
+            ReadMemoryRequest(object_kind=ObjectKind.EVENT, object_id="evt_img", scope_id=SCOPE)
+        ).payload
+    )
+    asset = dict(
+        ReadMemory(views=views).execute(  # type: ignore[arg-type]
+            ReadMemoryRequest(object_kind=ObjectKind.ASSET, object_id="a1", scope_id=SCOPE)
+        ).payload
+    )
+
+    for key in ("title", "summary", "short_summary", "members", "people", "time", "place", "coverage", "content_items"):
+        assert key in event
+    for key in ("file_name", "media_type", "captured_at", "captured_location", "observation", "people", "place", "events"):
+        assert key in asset
+    assert asset["observation"] is None
+
+
+def test_video_search_preview_carries_unified_event_fields() -> None:
+    views = _VideoReadViews()
+    tools = object.__new__(MemoryReadTools)
+    tools._views = views  # type: ignore[attr-defined]
+    hit = SearchHit(
+        ref=views.group.ref,
+        content={"caption": "搜索侧原始 content"},
+        matched_fields=("group_description",),
+    )
+    content = tools._video_result_content(hit, scope_id=SCOPE, fallback={})
+    assert content["title"] == "海边玩球"
+    assert content["summary"] == "沙滩排球 sunsetball"
+    assert content["members"][0]["file_name"] == "frame1.jpg"
+    assert content["content_items"]
+
+
+def test_video_keyframe_search_preview_carries_root_seconds_and_observation() -> None:
+    views = _VideoReadViews()
+    tools = object.__new__(MemoryReadTools)
+    tools._views = views  # type: ignore[attr-defined]
+    hit = SearchHit(ref=views.frame.ref, content={})
+    content = tools._video_result_content(hit, scope_id=SCOPE, fallback={})
+    assert content["root_asset_id"] == VIDEO
+    assert content["source_start_sec"] == 1.0
+    assert content["source_end_sec"] == 1.0
+    assert content["observation"]["caption"] == "画面里在海边玩球"
+    assert content["observation"]["ocr_text"] == "禁止游泳"

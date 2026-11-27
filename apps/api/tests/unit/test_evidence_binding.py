@@ -193,6 +193,13 @@ def test_spoken_content_is_satisfied_only_by_transcript_segments() -> None:
     assert binding.verdict is BindingVerdict.SATISFIES
 
 
+def test_recall_alone_does_not_confirm_time_or_place() -> None:
+    """召回一组媒体不等于确认了拍摄时间或地点。"""
+    for value_type in (RequirementValueType.TIME, RequirementValueType.PLACE):
+        binding = bind_requirement(requirement(value_type), [retrieval_fact()])
+        assert binding.verdict is BindingVerdict.UNSUPPORTED
+
+
 def test_recalled_person_does_not_satisfy_photo_identity() -> None:
     recalled = Fact(
         "object_person",

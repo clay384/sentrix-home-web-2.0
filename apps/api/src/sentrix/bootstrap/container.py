@@ -862,6 +862,8 @@ class Container:
             faces=self.face_repository,
             places=self.asset_place_repository,
             versions=self.scope_versions,
+            # 关键帧 read 与图片资产 read 用同一份权威观察。
+            observations=self.observation_repository,
         )
 
     @cached_property

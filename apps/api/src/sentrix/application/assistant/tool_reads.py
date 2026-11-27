@@ -17,13 +17,20 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 
-from sentrix.application.assistant.read_memory import ReadMemory, ReadMemoryRequest
+from sentrix.application.assistant.read_memory import (
+    ReadMemory,
+    ReadMemoryRequest,
+    build_video_asset_payload,
+    build_video_event_payload,
+    build_video_frame_payload,
+)
 from sentrix.application.assistant.tool_outcome import ToolOutcome, failure
 from sentrix.application.memories.read_memory_view import ReadMemoryViews
 from sentrix.application.retrieval.search_memories import SearchMemories
 from sentrix.domain.assistant.ports import ResultSetRepository
 from sentrix.domain.assistant.result_set import ResultSet, ResultSetEntry
 from sentrix.domain.media.memory_refs import (
+    VIDEO_ASSET,
     VIDEO_GROUP,
     VIDEO_KEYFRAME,
     VIDEO_SCENE,
@@ -460,14 +467,22 @@ class MemoryReadTools:
     @classmethod
     def _video_content(cls, hit: SearchHit) -> Mapping[str, object]:
         """视频原生对象：正文完整返回；超端点硬预算时显式要求按字段/章节读取。"""
-        content = dict(hit.content)
-        content["source_kind"] = hit.ref.resolved_source_kind
-        content["preview"] = False
-        content["content_complete"] = True
-        if len(json.dumps(content, ensure_ascii=False, default=str)) <= cls._VIDEO_OBJECT_HARD_CHARS:
-            return content
+        return cls._bounded_video_payload(
+            dict(hit.content), hit.ref.resolved_source_kind
+        )
+
+    @classmethod
+    def _bounded_video_payload(
+        cls, content: Mapping[str, object], source_kind: str
+    ) -> Mapping[str, object]:
+        payload = dict(content)
+        payload["source_kind"] = source_kind
+        payload["preview"] = False
+        payload["content_complete"] = True
+        if len(json.dumps(payload, ensure_ascii=False, default=str)) <= cls._VIDEO_OBJECT_HARD_CHARS:
+            return payload
         return {
-            "source_kind": hit.ref.resolved_source_kind,
+            "source_kind": source_kind,
             "preview": False,
             "content_complete": False,
             "content_omitted": True,
@@ -478,6 +493,44 @@ class MemoryReadTools:
                 "读取具体章节（组/场景/原文/转写）；不会自动截断或反复压缩。"
             ),
         }
+
+    def _video_result_content(
+        self, hit: SearchHit, *, scope_id: str, fallback: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """把视频检索结果补成与 read_memory 相同的事件/资产字段。
+
+        搜索侧负责召回与排序；这里只把命中引用投影成统一读取形状。视图缺失时
+        退回搜索侧已给的原文，不伪造字段。
+        """
+        kind = hit.ref.resolved_source_kind
+        views = self._views
+        if views is None:
+            return fallback
+        try:
+            if kind == VIDEO_GROUP:
+                view = views.video_group(
+                    hit.ref.object_id, scope_id=scope_id, video_id=hit.ref.root_asset_id
+                )
+                if view is not None:
+                    return self._bounded_video_payload(build_video_event_payload(view), kind)
+            elif kind == VIDEO_SCENE:
+                view = views.video_scene(hit.ref.object_id, scope_id=scope_id)
+                if view is not None:
+                    return self._bounded_video_payload(build_video_event_payload(view), kind)
+            elif kind == VIDEO_KEYFRAME:
+                view = views.video_frame(hit.ref.object_id, scope_id=scope_id)
+                if view is not None:
+                    asset_view = views.video_asset(view.video_id, scope_id=scope_id)
+                    return self._bounded_video_payload(
+                        build_video_frame_payload(view, asset_view=asset_view), kind
+                    )
+            elif kind == VIDEO_ASSET:
+                view = views.video_asset(hit.ref.object_id, scope_id=scope_id)
+                if view is not None:
+                    return self._bounded_video_payload(build_video_asset_payload(view), kind)
+        except Exception as error:  # noqa: BLE001 - 预览补字段失败不能吞掉检索结果
+            log.warning("video preview enrichment failed for %s: %s", kind, error)
+        return fallback
 
     _PREVIEW_TOTAL_CHARS = 32000
 
@@ -516,6 +569,11 @@ class MemoryReadTools:
     def _visible(self, result: SearchResult, result_set: ResultSet) -> Mapping[str, object]:
         objects = []
         for entry, hit in zip(result_set.entries, result.hits, strict=False):
+            content = self._preview_content(hit)
+            if hit.ref.resolved_source_kind in VIDEO_SOURCE_KINDS:
+                content = self._video_result_content(
+                    hit, scope_id=result_set.scope_id, fallback=content
+                )
             objects.append(
                 {
                     "handle": entry.handle,
@@ -529,7 +587,7 @@ class MemoryReadTools:
                     "score": round(float(hit.score), 6),
                     "channels": dict(hit.channels),
                     "matched_fields": list(hit.matched_fields),
-                    "content": self._preview_content(hit),
+                    "content": content,
                 }
             )
         self._cap_total_preview(objects)
@@ -543,8 +601,9 @@ class MemoryReadTools:
             "note": (
                 "图片对象是有界预览：event 的 members/content_items 最多 4 条、单条 300 字；"
                 "asset 的 OCR/正文也有截断。完整 OCR/正文/成员/关联用 read_memory；看图细节用 inspect_asset。"
-                "视频原生对象（组/场景/原视频/关键帧）正文完整返回，content_complete=false 时"
-                "请用 read_memory 按 relation/fields 读取，不静默截断。"
+                "视频事件（组/场景）带与图片事件同构的 title/summary/members/content_items，"
+                "视频关键帧带 root、源片秒数与观察字段；视频原生正文完整返回，"
+                "content_complete=false 时请用 read_memory 按 relation/fields 读取，不静默截断。"
                 "交付/inspect/read 使用 ref_token 以避免跨结果集同名句柄歧义；"
                 "事件对象的 content.members[*].ref 可直接用于 read/inspect/final。"
                 "事件成员不等同于已交付图片。"

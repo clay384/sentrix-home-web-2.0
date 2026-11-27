@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
 
@@ -33,7 +33,7 @@ from sentrix.domain.media.memory_refs import (
     fingerprint,
 )
 from sentrix.domain.media.models import Asset, MediaType
-from sentrix.domain.media.ports import AssetRepository, VideoRepository
+from sentrix.domain.media.ports import AssetRepository, ObservationRepository, VideoRepository
 from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.memories.events import EventRecord
 from sentrix.domain.memories.ports import EventRepository
@@ -96,6 +96,59 @@ class VideoSegmentView:
 
 
 @dataclass(frozen=True, slots=True)
+class VideoObservationView:
+    """关键帧自己的观察结果；字段与图片资产 read 的 observation 对齐。"""
+
+    id: str
+    revision: int
+    active_build_id: str
+    source_type: str
+    caption: str = ""
+    short_caption: str = ""
+    detail_caption: str = ""
+    ocr_text: str = ""
+    tags: tuple[str, ...] = ()
+    entities: tuple[str, ...] = ()
+    place: str = ""
+    activity: str = ""
+    event_type: str = ""
+    field_states: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def text(self) -> str:
+        return self.detail_caption or self.short_caption or self.caption
+
+
+@dataclass(frozen=True, slots=True)
+class VideoContentItemView:
+    """视频事件的内容条目：组 caption/OCR 或关键帧观察描述。
+
+    ``asset_id``/``observation_id`` 为空表示来源是组级文本，而不是某张关键帧观察。
+    """
+
+    text: str
+    observation_id: str = ""
+    asset_id: str = ""
+    observation_revision: int = 0
+    evidence_refs: tuple[str, ...] = ()
+    group_id: str = ""
+    source: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class VideoGroupCaptionView:
+    """场景按 group_ids 取到的组级文本，供场景 read 走组 caption 而不是占位摘要。"""
+
+    group_id: str
+    group_index: int | None
+    caption: str
+    short_caption: str
+    ocr_text: str
+    first_frame_sec: float | None
+    last_frame_sec: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class VideoFrameView:
     ref: MemoryObjectRef
     frame_id: str
@@ -111,6 +164,7 @@ class VideoFrameView:
     scene_ids: tuple[str, ...]
     group_ids: tuple[str, ...]
     occurrences: tuple[VideoOccurrenceView, ...]
+    observation: VideoObservationView | None = None
     valid: bool = True
     stale_reason: str = ""
 
@@ -140,6 +194,7 @@ class VideoGroupView:
     time: VideoTimeView
     place: VideoPlaceView
     read_fingerprint: str
+    content_items: tuple[VideoContentItemView, ...] = ()
     stale_reason: str = ""
 
 
@@ -161,6 +216,8 @@ class VideoSceneView:
     time: VideoTimeView
     place: VideoPlaceView
     read_fingerprint: str
+    group_captions: tuple[VideoGroupCaptionView, ...] = ()
+    content_items: tuple[VideoContentItemView, ...] = ()
     stale_reason: str = ""
 
 
@@ -242,6 +299,7 @@ class VideoMemoryViews:
         faces: FaceRepository,
         places: AssetPlaceRepository,
         versions: ScopeVersionReader | None = None,
+        observations: ObservationRepository | None = None,
     ) -> None:
         self._assets = assets
         self._video = video
@@ -249,6 +307,9 @@ class VideoMemoryViews:
         self._faces = faces
         self._places = places
         self._versions = versions
+        # 关键帧观察和图片资产 read 走同一份权威观察；未装配时字段保持为空，
+        # 不影响既有视频组/场景/帧的身份校验。
+        self._observations = observations
 
     # ---- 校验与通用读取 -------------------------------------------------
 
@@ -298,6 +359,31 @@ class VideoMemoryViews:
             identity_state=record.identity_state,
             description=record.description,
             evidence_refs=record.evidence_refs,
+        )
+
+    def _observation(self, frame_id: str) -> VideoObservationView | None:
+        if not frame_id or self._observations is None:
+            return None
+        observations = list(self._observations.list_by_asset(frame_id))
+        if not observations:
+            return None
+        active = [item for item in observations if item.active_build_id]
+        selected = max(active or observations, key=lambda item: (item.revision, item.updated_at))
+        return VideoObservationView(
+            id=selected.id,
+            revision=selected.revision,
+            active_build_id=selected.active_build_id,
+            source_type=selected.source_type,
+            caption=selected.caption,
+            short_caption=selected.short_caption,
+            detail_caption=selected.detail_caption,
+            ocr_text=selected.ocr_text,
+            tags=tuple(selected.tags),
+            entities=tuple(item.name for item in selected.entities),
+            place=selected.place,
+            activity=selected.activity,
+            event_type=selected.event_type,
+            field_states=dict(selected.field_states),
         )
 
     def _place(self, video: Asset, *, scene_place: str = "") -> VideoPlaceView:
@@ -471,6 +557,7 @@ class VideoMemoryViews:
             scene_ids=scene_ids,
             group_ids=group_ids,
             occurrences=self._occurrences(scope_id, [frame_id]) if frame_id else (),
+            observation=self._observation(frame_id),
             valid=not reasons,
             stale_reason=reasons[0] if reasons else "",
         )
@@ -590,6 +677,39 @@ class VideoMemoryViews:
             derived=self._derived(video.id),
             scene_map=self._scene_index_map(video.id),
         )
+
+    @staticmethod
+    def _group_content_items(
+        record: Mapping[str, object], frames: Sequence[VideoFrameView]
+    ) -> tuple[VideoContentItemView, ...]:
+        group_id = str(record.get("group_id") or "")
+        caption = str(record.get("caption") or "")
+        short_caption = str(record.get("short_caption") or "")
+        ocr_text = str(record.get("ocr_text") or "")
+        items: list[VideoContentItemView] = []
+        if caption:
+            items.append(VideoContentItemView(text=caption, group_id=group_id, source="group_caption"))
+        if short_caption and short_caption != caption:
+            items.append(
+                VideoContentItemView(text=short_caption, group_id=group_id, source="group_short_caption")
+            )
+        if ocr_text:
+            items.append(VideoContentItemView(text=ocr_text, group_id=group_id, source="group_ocr"))
+        for frame in frames:
+            observation = frame.observation
+            if observation is None or not observation.text:
+                continue
+            items.append(
+                VideoContentItemView(
+                    text=observation.text,
+                    observation_id=observation.id,
+                    asset_id=frame.frame_id,
+                    observation_revision=observation.revision,
+                    group_id=group_id,
+                    source="frame_observation",
+                )
+            )
+        return tuple(items)
 
     def _group_view(
         self,
@@ -721,8 +841,59 @@ class VideoMemoryViews:
             time=self._time(video, relative_start=first, relative_end=last),
             place=self._place(video),
             read_fingerprint=read_fingerprint,
+            content_items=self._group_content_items(record, frames),
             stale_reason=reasons[0] if reasons else "",
         )
+
+    def _group_captions(
+        self, video_id: str, group_ids: Sequence[str]
+    ) -> tuple[VideoGroupCaptionView, ...]:
+        """按 group_ids 直接读组级文本；不展开帧，也不伪造缺失组。"""
+        captions: list[VideoGroupCaptionView] = []
+        for group_id in group_ids:
+            record = self._video.read_video_memory_record(video_id, group_id)
+            if not isinstance(record, Mapping):
+                continue
+            captions.append(
+                VideoGroupCaptionView(
+                    group_id=group_id,
+                    group_index=_int(record.get("group_index")),
+                    caption=str(record.get("caption") or ""),
+                    short_caption=str(record.get("short_caption") or ""),
+                    ocr_text=str(record.get("ocr_text") or ""),
+                    first_frame_sec=_float(record.get("first_frame_sec")),
+                    last_frame_sec=_float(record.get("last_frame_sec")),
+                )
+            )
+        return tuple(captions)
+
+    @staticmethod
+    def _scene_content_items(
+        group_captions: Sequence[VideoGroupCaptionView],
+    ) -> tuple[VideoContentItemView, ...]:
+        items: list[VideoContentItemView] = []
+        for group in group_captions:
+            if group.caption:
+                items.append(
+                    VideoContentItemView(
+                        text=group.caption, group_id=group.group_id, source="group_caption"
+                    )
+                )
+            if group.short_caption and group.short_caption != group.caption:
+                items.append(
+                    VideoContentItemView(
+                        text=group.short_caption,
+                        group_id=group.group_id,
+                        source="group_short_caption",
+                    )
+                )
+            if group.ocr_text:
+                items.append(
+                    VideoContentItemView(
+                        text=group.ocr_text, group_id=group.group_id, source="group_ocr"
+                    )
+                )
+        return tuple(items)
 
     def scene(self, scene_id: str, *, scope_id: str) -> VideoSceneView | None:
         event = self._events.get(scene_id)
@@ -765,6 +936,8 @@ class VideoMemoryViews:
                 for group_id in self._groups_for_frame(root, frame.frame_id)
             )
         )
+        group_captions = self._group_captions(video.id, group_ids)
+        content_items = self._scene_content_items(group_captions)
         segments = self._scene_segments(event, root)
         native = {
             "scene_id": event.id,
@@ -835,6 +1008,8 @@ class VideoMemoryViews:
             ),
             place=self._place(video, scene_place=event.place),
             read_fingerprint=read_fingerprint,
+            group_captions=group_captions,
+            content_items=content_items,
             stale_reason=reasons[0] if reasons else "",
         )
 

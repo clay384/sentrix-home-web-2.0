@@ -60,11 +60,14 @@ def _object_schema(properties: Mapping[str, Any], required: Sequence[str]) -> Ma
 
 SEARCH_MEMORIES = ToolSpec(
     name="search_memories",
-    brief="检索图片与视频记忆：原图/原视频、图片事件或视频组/场景，可按内容、时间、地点、人物、来源筛选。",
+    brief="检索图片与视频记忆：事件（图片事件或视频片段）或资产（图片原始资产或视频关键帧）。",
     description=(
-        "检索统一的多模态记忆。granularity=event 返回事件（图片事件或视频原生组/场景："
-        "标题、摘要、成员、人物、时间地点、画面/OCR/转写命中）；granularity=asset 返回"
-        "原图、原视频或视频关键帧及其观察字段。"
+        "检索统一的多模态记忆。granularity=event 返回事件：图片事件或视频片段（组/场景）描述，"
+        "两者字段同构——标题、短摘要、正文摘要、时间地点、成员、参与者、覆盖与内容条目；"
+        "视频摘要来自组 caption/short_caption，不是“视频场景 N”占位。"
+        "granularity=asset 返回资产：图片原始资产或视频关键帧，两者字段同构——资产引用、"
+        "文件名/路径、拍摄时间地点、观察 caption/OCR/标签/实体；关键帧另带 root 与 "
+        "source_start_sec/source_end_sec 真实秒数。原视频是根素材，可在需要原片时交付。"
         "query 是内容词或自然语言描述；纯结构化筛选时可以为空，但 query 与全部条件都空会被拒绝。"
         "filters.time 用自然语言（如 2023年7月、去年夏天），由后端按本回合的当前日期解释；"
         "time_range/start_date/end_date 接受 ISO 日期或区间，end 日期包含当天，不做月/年粗化；"
@@ -181,19 +184,25 @@ SEARCH_MEMORIES = ToolSpec(
     satisfies=(EvidenceType.PHOTO_SET, EvidenceType.SPOKEN_CONTENT),
     required=(),
     free_description=(
-        "检索图片事件或资产，支持内容、时间、地点、人物与精确字面筛选；返回完整对象字段与来源。"
+        "检索图片事件/视频片段或图片资产/视频关键帧，支持内容、时间、地点、人物与精确字面筛选；"
+        "返回完整对象字段与来源。"
     ),
 )
 
 READ_MEMORY = ToolSpec(
     name="read_memory",
-    brief="按引用读取图片事件/原图、视频组/场景/原视频/关键帧的完整字段与关联对象。",
+    brief="按引用读取图片与视频的事件/资产：图片事件/视频片段、图片原始资产/视频关键帧及原视频。",
     description=(
-        "按检索返回的 handle 或对象 ID 读取完整内容。图片事件返回 active 文档正文、成员与人物投影；"
-        "原图返回有效观察的描述/OCR/标签/实体、人物出现、时地与关联事件引用。"
-        "视频原生对象按 native 权威读取：组/场景返回完整 caption/short_caption/OCR/tags/entities、"
-        "片段转写、片段与关键帧映射；原视频返回状态、audio_status、组/帧/转写；关键帧返回源视频、"
-        "真实秒数与所属组/场景。视频来源没有图片 document_id 是正常的，不用它判定失效。"
+        "按检索返回的 handle 或对象 ID 读取完整内容；同一套 read 同时支持图片与视频、事件与资产。"
+        "图片事件返回 active 文档正文、成员与人物投影；原图返回有效观察的描述/OCR/标签/实体、"
+        "人物出现、时地与关联事件引用。"
+        "视频片段（组/场景）返回与图片事件同构的 title/short_summary/summary/time/place/"
+        "members/participants/coverage/content_items；summary/short 取组 caption/short_caption，"
+        "场景按 group_ids 补组 caption/content_items，不用“视频场景 N / 视频场景 · start~end”占位。"
+        "视频关键帧返回与图片资产同构的资产字段：root、file_name/path、captured_at/place、"
+        "源片秒数（source_start_sec/source_end_sec）与观察 caption/OCR/标签/实体。"
+        "原视频返回状态、audio_status、组/帧/转写；视频来源没有图片 document_id 是正常的，"
+        "不用它判定失效。"
         "relation=self 只读自身，events 读资产关联事件/组/场景，assets 读事件源视频与成员资产。"
         "fields 可限定返回字段；limit/continuation 用于成员或关联对象较多的集合，续页令牌绑定 "
         "scope/对象指纹/section，过期会明确 continuation_stale。"
@@ -238,7 +247,9 @@ READ_MEMORY = ToolSpec(
         EvidenceType.SPOKEN_CONTENT,
     ),
     required=(),
-    free_description="按引用读取图片事件/原图或视频原生组/场景/原视频/关键帧的完整字段与关联对象。",
+    free_description=(
+        "按引用读取图片事件/视频片段或图片资产/视频关键帧/原视频的完整字段与关联对象。"
+    ),
 )
 
 GET_PERSON_PROFILE = ToolSpec(
@@ -345,7 +356,9 @@ INSPECT_ASSET = ToolSpec(
     satisfies=(EvidenceType.VISUAL_OBSERVATION, EvidenceType.VISIBLE_TEXT),
     required=(),
     cost_class=CostClass.EXPENSIVE,
-    free_description="对单张资产按具体问题临时查看；结果不写回长期记忆。",
+    free_description=(
+        "对单张图片或已有关键帧按具体问题临时查看；原视频只返回 read 入口，不抽帧、不写回长期记忆。"
+    ),
 )
 
 FINAL_ANSWER_TOOL = "final_answer"
@@ -362,9 +375,10 @@ FINAL_ANSWER = ToolSpec(
     brief="给出最终回答并结束本轮；交付原图/原视频/事件/视频组或场景填 selected_object_handles。",
     description=(
         "给出最终回答并结束本轮。answer 是给用户的话；要交付对象，就在同一次调用里把它们在本回合"
-        "结果集中的 handle 填进 selected_object_handles。可交付原图、原视频、图片事件、视频原生组/场景"
-        "或已有关键帧；视频事件不以缺 document_id 被拒绝。原视频按 root 去重，引用仍保留具体命中的"
-        "组/片段。交付事件不自动等于交付它的全部成员图片；题目要求图片或原片时显式交付资产。"
+        "结果集中的 handle 填进 selected_object_handles。事件题交付视频片段事件或原视频，资产题交付"
+        "关键帧或原视频；list 类题目按 root 映射最终交付附件。可交付图片事件、原图、原视频、"
+        "视频片段（组/场景）或已有关键帧；视频事件不以缺 document_id 被拒绝。原视频按 root 去重，"
+        "引用仍保留具体命中的组/片段。交付事件不自动等于交付它的全部成员图片；题目要求图片或原片时显式交付资产。"
         "search/read_memory 已返回的内容可以直接引用，不需要额外工具轮。草稿不会先展示后撤回；"
         "最终稿才提交正文与交付。"
     ),
@@ -408,7 +422,7 @@ FINAL_ANSWER = ToolSpec(
     satisfies=(EvidenceType.DELIVERED_PHOTO,),
     required=("answer",),
     free_description=(
-        "给出最终回答并结束本轮；要交付的事件或图片在同一次调用里填 selected_object_handles。"
+        "给出最终回答并结束本轮；要交付的事件/视频片段或图片/关键帧在同一次调用里填 selected_object_handles。"
     ),
 )
 

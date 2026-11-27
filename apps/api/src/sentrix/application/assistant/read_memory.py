@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sentrix.application.memories.read_memory_view import (
     ReadMemoryViews,
@@ -75,6 +76,451 @@ def _selected(payload: Mapping[str, object], fields: Sequence[str]) -> Mapping[s
         # 「字段确实是空」与「字段名不存在」。
         raise UnknownFields(unknown)
     return {key: value for key, value in payload.items() if key in fields}
+
+
+#: 构建产物会把没有语义的场景标题/摘要写成这两种占位；read 不能把它们当内容。
+_SCENE_PLACEHOLDER = re.compile(r"^\s*视频场景\s*\d*\s*(?:[·:：\-–—].*)?$")
+
+
+def _is_scene_placeholder(value: object) -> bool:
+    text = str(value or "").strip()
+    return bool(text) and bool(_SCENE_PLACEHOLDER.match(text))
+
+
+def _first_line(value: object) -> str:
+    for line in str(value or "").splitlines():
+        text = line.strip()
+        if text:
+            return text
+    return ""
+
+
+def _observation_text(observation: object) -> str:
+    if observation is None:
+        return ""
+    text = getattr(observation, "text", "")
+    if text:
+        return str(text)
+    return str(
+        getattr(observation, "detail_caption", "")
+        or getattr(observation, "short_caption", "")
+        or getattr(observation, "caption", "")
+        or ""
+    )
+
+
+def video_observation_payload(observation: object) -> dict[str, object] | None:
+    """关键帧观察与图片资产 read 的 observation 同构。"""
+    if observation is None:
+        return None
+    return {
+        "id": getattr(observation, "id", ""),
+        "revision": int(getattr(observation, "revision", 0) or 0),
+        "active_build_id": getattr(observation, "active_build_id", ""),
+        "source_type": getattr(observation, "source_type", ""),
+        "caption": getattr(observation, "caption", ""),
+        "short_caption": getattr(observation, "short_caption", ""),
+        "detail_caption": getattr(observation, "detail_caption", ""),
+        "ocr_text": getattr(observation, "ocr_text", ""),
+        "tags": list(getattr(observation, "tags", ()) or ()),
+        "entities": list(getattr(observation, "entities", ()) or ()),
+        "place": getattr(observation, "place", ""),
+        "activity": getattr(observation, "activity", ""),
+        "event_type": getattr(observation, "event_type", ""),
+        "field_states": dict(getattr(observation, "field_states", {}) or {}),
+    }
+
+
+def video_content_item_payload(item: object) -> dict[str, object]:
+    return {
+        "text": getattr(item, "text", ""),
+        "observation_id": getattr(item, "observation_id", ""),
+        "asset_id": getattr(item, "asset_id", ""),
+        "observation_revision": int(getattr(item, "observation_revision", 0) or 0),
+        "evidence_refs": list(getattr(item, "evidence_refs", ()) or ()),
+        "group_id": getattr(item, "group_id", ""),
+        "source": getattr(item, "source", ""),
+    }
+
+
+def video_group_caption_payload(item: object) -> dict[str, object]:
+    return {
+        "group_id": getattr(item, "group_id", ""),
+        "group_index": getattr(item, "group_index", None),
+        "caption": getattr(item, "caption", ""),
+        "short_caption": getattr(item, "short_caption", ""),
+        "ocr_text": getattr(item, "ocr_text", ""),
+        "first_frame_sec": getattr(item, "first_frame_sec", None),
+        "last_frame_sec": getattr(item, "last_frame_sec", None),
+    }
+
+
+def video_occurrence_payload(item: object) -> dict[str, object]:
+    return {
+        "face_instance_id": getattr(item, "face_instance_id", ""),
+        "person_id": getattr(item, "person_id", ""),
+        "label": getattr(item, "label", ""),
+        "name": getattr(item, "name", ""),
+        "identity_state": getattr(item, "identity_state", ""),
+        "description": getattr(item, "description", ""),
+        "evidence_refs": list(getattr(item, "evidence_refs", ()) or ()),
+    }
+
+
+def video_time_payload(time: object) -> dict[str, object]:
+    captured_at = getattr(time, "captured_at", None)
+    relative_start = getattr(time, "relative_start_sec", None)
+    relative_end = getattr(time, "relative_end_sec", None)
+    payload: dict[str, object] = {
+        "captured_at": _iso(captured_at),
+        "recorded_at": _iso(getattr(time, "recorded_at", None)),
+        "relative_start_sec": relative_start,
+        "relative_end_sec": relative_end,
+        "event_time_start": _iso(getattr(time, "event_time_start", None)),
+        "event_time_end": _iso(getattr(time, "event_time_end", None)),
+        "basis": getattr(time, "basis", "source_video_seconds"),
+    }
+    # 源视频拍摄时间 + 片段起止秒数；缺失任一端时只报相对秒数，不编造绝对时间。
+    if captured_at is not None:
+        if relative_start is not None:
+            payload["absolute_start"] = (
+                captured_at + timedelta(seconds=float(relative_start))
+            ).isoformat()
+        if relative_end is not None:
+            payload["absolute_end"] = (
+                captured_at + timedelta(seconds=float(relative_end))
+            ).isoformat()
+    return payload
+
+
+def video_place_payload(place: object) -> dict[str, object]:
+    if place is None:
+        return {}
+    resolved = str(getattr(place, "resolved_place", "") or "")
+    captured = str(getattr(place, "captured_location", "") or "")
+    scene = str(getattr(place, "scene_place", "") or "")
+    return {
+        "display_place": resolved or captured or scene,
+        "captured_location": captured,
+        "resolved_place": resolved,
+        "scene_place": scene,
+        "precision": getattr(place, "precision", "unknown"),
+        "inherited_gps": getattr(place, "inherited_gps", False),
+    }
+
+
+def _video_place_text(place: object) -> str:
+    return str(
+        getattr(place, "resolved_place", "")
+        or getattr(place, "captured_location", "")
+        or getattr(place, "scene_place", "")
+        or ""
+    )
+
+
+def _video_root_ref(video_id: str) -> dict[str, object]:
+    return {
+        "object_kind": "asset",
+        "object_id": video_id,
+        "source_kind": "video_asset",
+        "root_asset_id": video_id,
+    }
+
+
+def _video_member_payload(
+    frame: VideoFrameView, *, captured_at: str, place: str
+) -> dict[str, object]:
+    return {
+        "ref": frame.ref.as_dict(),
+        "media_type": frame.media_type or "image",
+        "captured_at": captured_at,
+        "text": _observation_text(getattr(frame, "observation", None)),
+        "place": place,
+        "file_name": frame.file_name,
+        "timestamp_sec": frame.timestamp_sec,
+        "valid": frame.valid,
+        "stale_reason": frame.stale_reason,
+    }
+
+
+def _video_coverage(view: VideoGroupView | VideoSceneView) -> dict[str, object]:
+    frames = view.frames
+    missing_description = sum(
+        1 for frame in frames if not _observation_text(getattr(frame, "observation", None))
+    )
+    excluded = sum(1 for frame in frames if not frame.valid)
+    pending_people = sum(1 for item in view.occurrences if not getattr(item, "name", ""))
+    notes: list[str] = []
+    if missing_description:
+        notes.append(f"{missing_description} 个关键帧没有观察描述")
+    if excluded:
+        notes.append(f"{excluded} 个关键帧当前不可用")
+    if pending_people:
+        notes.append(f"{pending_people} 个人物出现尚未确认姓名")
+    return {
+        "included_members": len(frames),
+        "excluded_members": excluded,
+        "missing_description": missing_description,
+        "missing_people": pending_people,
+        "notes": notes,
+    }
+
+
+def _video_source_refs(view: VideoGroupView | VideoSceneView) -> list[dict[str, object]]:
+    refs: list[dict[str, object]] = [_video_root_ref(view.video_id), view.ref.as_dict()]
+    refs.extend(frame.ref.as_dict() for frame in view.frames)
+    deduped: list[dict[str, object]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for ref in refs:
+        key = (
+            str(ref.get("object_kind") or ""),
+            str(ref.get("object_id") or ""),
+            str(ref.get("source_kind") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(ref)
+    return deduped
+
+
+def build_video_event_payload(view: VideoGroupView | VideoSceneView) -> dict[str, object]:
+    """视频片段（组/场景）与图片事件同构的事件读取载荷。
+
+    summary/short 只来自组 caption/short_caption；场景标题/摘要里的
+    ``视频场景 N`` / ``视频场景 · start~end`` 占位不会被当成内容返回。
+    """
+    is_group = isinstance(view, VideoGroupView)
+    frames = view.frames
+    if is_group:
+        title = view.short_caption or _first_line(view.caption)
+        summary = view.caption or view.short_caption
+        short_summary = view.short_caption or _first_line(view.caption)
+    else:
+        captions = [
+            item.caption or item.short_caption
+            for item in view.group_captions
+            if not _is_scene_placeholder(item.caption) and (item.caption or item.short_caption)
+        ]
+        title = "" if _is_scene_placeholder(view.title) else view.title
+        if not title and view.group_captions:
+            first = view.group_captions[0]
+            title = first.short_caption or _first_line(first.caption)
+        summary = "\n".join(captions)
+        if not summary and not _is_scene_placeholder(view.summary):
+            summary = view.summary
+        short_summary = next(
+            (item.short_caption for item in view.group_captions if item.short_caption), ""
+        )
+        if not short_summary:
+            short_summary = _first_line(summary)
+    captured_at = _iso(getattr(view.time, "captured_at", None))
+    place_text = _video_place_text(view.place)
+    payload: dict[str, object] = {
+        "object_kind": "event",
+        "source_kind": view.ref.resolved_source_kind,
+        "ref": view.ref.as_dict(),
+        "video_id": view.video_id,
+        "native": dict(view.native),
+        "section": "self",
+        "title": title,
+        "short_summary": short_summary,
+        "summary": summary,
+        "captured_at": captured_at,
+        "members": [
+            _video_member_payload(frame, captured_at=captured_at, place=place_text)
+            for frame in frames
+        ],
+        "participants": [video_occurrence_payload(item) for item in view.occurrences],
+        # 与图片事件的 people 同键；candidate 仍不会被当成已确认姓名。
+        "people": [video_occurrence_payload(item) for item in view.occurrences],
+        "coverage": _video_coverage(view),
+        "content_items": [video_content_item_payload(item) for item in view.content_items],
+        "source_refs": _video_source_refs(view),
+        "frames": [video_frame_summary_payload(frame) for frame in frames],
+        "segments": [_segment_payload(segment) for segment in view.segments],
+        "segment_ids": list(view.segment_ids),
+        "occurrences": [video_occurrence_payload(item) for item in view.occurrences],
+        "time": video_time_payload(view.time),
+        "place": video_place_payload(view.place),
+        "stale_reason": view.stale_reason,
+    }
+    if is_group:
+        payload.update(
+            {
+                "group_id": view.group_id,
+                "group_index": view.group_index,
+                "selection_group": view.selection_group,
+                "status": view.status,
+                "caption": view.caption,
+                "short_caption": view.short_caption,
+                "ocr_text": view.ocr_text,
+                "tags": list(view.tags),
+                "entities": list(view.entities),
+                "first_frame_sec": view.first_frame_sec,
+                "last_frame_sec": view.last_frame_sec,
+                "signature": [
+                    list(item) if isinstance(item, Sequence) else item for item in view.signature
+                ],
+                "scene_ids": list(view.scene_ids),
+            }
+        )
+    else:
+        payload.update(
+            {
+                "scene_id": view.scene_id,
+                "scene_index": view.scene_index,
+                "event_type": view.event_type,
+                "group_ids": list(view.group_ids),
+                "group_captions": [
+                    video_group_caption_payload(item) for item in view.group_captions
+                ],
+            }
+        )
+    return payload
+
+
+def video_frame_summary_payload(frame: VideoFrameView) -> dict[str, object]:
+    """帧列表中的一行；与图片资产 read 共享 root/source/observation 字段。"""
+    return {
+        "ref": frame.ref.as_dict(),
+        "frame_id": frame.frame_id,
+        "video_id": frame.video_id,
+        "root_asset_id": frame.video_id,
+        "timestamp_sec": frame.timestamp_sec,
+        "source_start_sec": frame.timestamp_sec,
+        "source_end_sec": frame.timestamp_sec,
+        "file_name": frame.file_name,
+        "path": frame.path,
+        "media_type": frame.media_type,
+        "status": frame.status,
+        "content_sha256": frame.content_sha256,
+        "scene_ids": list(frame.scene_ids),
+        "group_ids": list(frame.group_ids),
+        "observation": video_observation_payload(getattr(frame, "observation", None)),
+        "valid": frame.valid,
+        "stale_reason": frame.stale_reason,
+    }
+
+
+def build_video_frame_payload(
+    view: VideoFrameView, *, asset_view: VideoAssetView | None = None
+) -> dict[str, object]:
+    time = getattr(asset_view, "time", None)
+    place = getattr(asset_view, "place", None)
+    return {
+        "object_kind": "asset",
+        "source_kind": view.ref.resolved_source_kind,
+        "ref": view.ref.as_dict(),
+        "video_id": view.video_id,
+        "root_asset_id": view.video_id,
+        "root_ref": (
+            asset_view.ref.as_dict() if asset_view is not None else _video_root_ref(view.video_id)
+        ),
+        "frame_id": view.frame_id,
+        "timestamp_sec": view.timestamp_sec,
+        "source_timestamp_sec": view.timestamp_sec,
+        "source_start_sec": view.timestamp_sec,
+        "source_end_sec": view.timestamp_sec,
+        "file_name": view.file_name,
+        "path": view.path,
+        "media_type": view.media_type,
+        "status": view.status,
+        "content_sha256": view.content_sha256,
+        "valid": view.valid,
+        "captured_at": _iso(getattr(time, "captured_at", None)) if time is not None else "",
+        "captured_location": getattr(place, "captured_location", "") if place is not None else "",
+        "place": video_place_payload(place),
+        "observation": video_observation_payload(getattr(view, "observation", None)),
+        "section": "self",
+        "groups": [
+            _video_group_ref(group_id, view.video_id) for group_id in view.group_ids
+        ],
+        "scenes": [_video_scene_ref(scene_id) for scene_id in view.scene_ids],
+        "occurrences": [video_occurrence_payload(item) for item in view.occurrences],
+        "people": [video_occurrence_payload(item) for item in view.occurrences],
+        "stale_reason": view.stale_reason,
+    }
+
+
+def build_video_asset_payload(view: VideoAssetView) -> dict[str, object]:
+    return {
+        "object_kind": "asset",
+        "source_kind": view.ref.resolved_source_kind,
+        "ref": view.ref.as_dict(),
+        "video_id": view.video_id,
+        "root_asset_id": view.video_id,
+        "native": dict(view.native),
+        "file_name": str(view.native.get("source_file") or ""),
+        "path": str(view.native.get("source_path") or ""),
+        "captured_at": _iso(view.time.captured_at),
+        "captured_location": view.place.captured_location,
+        "status": view.status,
+        "audio_status": view.audio_status,
+        "processing_version": view.processing_version,
+        "section": "self",
+        "groups": [
+            {
+                "ref": group.ref.as_dict(),
+                "group_id": group.group_id,
+                "group_index": group.group_index,
+                "status": group.status,
+                "caption": group.caption,
+                "short_caption": group.short_caption,
+                "first_frame_sec": group.first_frame_sec,
+                "last_frame_sec": group.last_frame_sec,
+                "frame_ids": [frame.frame_id for frame in group.frames],
+                "segment_ids": list(group.segment_ids),
+                "scene_ids": list(group.scene_ids),
+            }
+            for group in view.groups
+        ],
+        "frames": [video_frame_summary_payload(frame) for frame in view.frames],
+        "segments": [_segment_payload(segment) for segment in view.segments],
+        "section_counts": {
+            "groups": len(view.groups),
+            "frames": len(view.frames),
+            "segments": len(view.segments),
+        },
+        "scene_ids": list(view.scene_ids),
+        "occurrences": [video_occurrence_payload(item) for item in view.occurrences],
+        "people": [video_occurrence_payload(item) for item in view.occurrences],
+        "time": video_time_payload(view.time),
+        "place": video_place_payload(view.place),
+        "stale_reason": view.stale_reason,
+    }
+
+
+def _video_group_ref(group_id: str, video_id: str = "") -> dict[str, object]:
+    root = video_id
+    if ":group:" in group_id:
+        root = group_id.rsplit(":group:", 1)[0]
+    return {
+        "object_kind": "event",
+        "object_id": group_id,
+        "source_kind": "video_group",
+        "root_asset_id": root,
+    }
+
+
+def _video_scene_ref(scene_id: str) -> dict[str, object]:
+    return {"object_kind": "event", "object_id": scene_id, "source_kind": "video_scene"}
+
+
+def _segment_payload(segment: object) -> dict[str, object]:
+    return {
+        "segment_id": getattr(segment, "segment_id", ""),
+        "video_id": getattr(segment, "video_id", ""),
+        "audio_id": getattr(segment, "audio_id", ""),
+        "start_sec": getattr(segment, "start_sec", 0.0),
+        "end_sec": getattr(segment, "end_sec", 0.0),
+        "source_start_sec": getattr(segment, "source_start_sec", 0.0),
+        "video_start_sec": getattr(segment, "video_start_sec", 0.0),
+        "video_end_sec": getattr(segment, "video_end_sec", 0.0),
+        "text": getattr(segment, "text", ""),
+        "speaker_label": getattr(segment, "speaker_label", ""),
+        "locator": dict(getattr(segment, "locator", {})),
+    }
 
 
 class ReadMemory:
@@ -428,6 +874,7 @@ class ReadMemory:
                     "media_type": "video",
                     "file_name": str(asset_view.native.get("source_file") or ""),
                     "captured_at": _iso(asset_view.time.captured_at),
+                    "root_asset_id": view.video_id,
                     "timestamp_sec": None,
                 }
             )
@@ -438,7 +885,15 @@ class ReadMemory:
                     "ref": frame.ref.as_dict(),
                     "media_type": frame.media_type,
                     "file_name": frame.file_name,
+                    "path": frame.path,
+                    "captured_at": _iso(view.time.captured_at),
+                    "root_asset_id": view.video_id,
                     "timestamp_sec": frame.timestamp_sec,
+                    "source_start_sec": frame.timestamp_sec,
+                    "source_end_sec": frame.timestamp_sec,
+                    "observation": video_observation_payload(
+                        getattr(frame, "observation", None)
+                    ),
                     "scene_ids": list(frame.scene_ids),
                     "group_ids": list(frame.group_ids),
                     "valid": frame.valid,
@@ -450,51 +905,7 @@ class ReadMemory:
     def _video_event_payload(
         self, view: VideoGroupView | VideoSceneView, scope_id: str
     ) -> dict[str, object]:
-        payload: dict[str, object] = {
-            "object_kind": "event",
-            "source_kind": view.ref.resolved_source_kind,
-            "ref": view.ref.as_dict(),
-            "video_id": view.video_id,
-            "native": dict(view.native),
-            "section": "self",
-            "frames": [self._frame_payload(frame) for frame in view.frames],
-            "segments": [self._segment_payload(segment) for segment in view.segments],
-            "segment_ids": list(view.segment_ids),
-            "occurrences": [self._occurrence_payload(item) for item in view.occurrences],
-            "time": self._time_payload(view.time),
-            "place": self._place_payload(view.place),
-            "stale_reason": view.stale_reason,
-        }
-        if isinstance(view, VideoGroupView):
-            payload.update(
-                {
-                    "group_id": view.group_id,
-                    "group_index": view.group_index,
-                    "selection_group": view.selection_group,
-                    "status": view.status,
-                    "caption": view.caption,
-                    "short_caption": view.short_caption,
-                    "ocr_text": view.ocr_text,
-                    "tags": list(view.tags),
-                    "entities": list(view.entities),
-                    "first_frame_sec": view.first_frame_sec,
-                    "last_frame_sec": view.last_frame_sec,
-                    "signature": [list(item) if isinstance(item, Sequence) else item for item in view.signature],
-                    "scene_ids": list(view.scene_ids),
-                }
-            )
-        else:
-            payload.update(
-                {
-                    "scene_id": view.scene_id,
-                    "scene_index": view.scene_index,
-                    "title": view.title,
-                    "summary": view.summary,
-                    "event_type": view.event_type,
-                    "group_ids": list(view.group_ids),
-                }
-            )
-        return payload
+        return build_video_event_payload(view)
 
     def _video_asset(self, request: ReadMemoryRequest) -> ReadMemoryResult:
         view = self._views.video_asset(request.object_id, scope_id=request.scope_id)
@@ -532,45 +943,7 @@ class ReadMemory:
                     len(items),
                 ),
             )
-        payload = {
-            "object_kind": "asset",
-            "source_kind": view.ref.resolved_source_kind,
-            "ref": view.ref.as_dict(),
-            "video_id": view.video_id,
-            "native": dict(view.native),
-            "status": view.status,
-            "audio_status": view.audio_status,
-            "processing_version": view.processing_version,
-            "section": "self",
-            "groups": [
-                {
-                    "ref": group.ref.as_dict(),
-                    "group_id": group.group_id,
-                    "group_index": group.group_index,
-                    "status": group.status,
-                    "caption": group.caption,
-                    "short_caption": group.short_caption,
-                    "first_frame_sec": group.first_frame_sec,
-                    "last_frame_sec": group.last_frame_sec,
-                    "frame_ids": [frame.frame_id for frame in group.frames],
-                    "segment_ids": list(group.segment_ids),
-                    "scene_ids": list(group.scene_ids),
-                }
-                for group in view.groups
-            ],
-            "frames": [self._frame_payload(frame) for frame in view.frames],
-            "segments": [self._segment_payload(segment) for segment in view.segments],
-            "section_counts": {
-                "groups": len(view.groups),
-                "frames": len(view.frames),
-                "segments": len(view.segments),
-            },
-            "scene_ids": list(view.scene_ids),
-            "occurrences": [self._occurrence_payload(item) for item in view.occurrences],
-            "time": self._time_payload(view.time),
-            "place": self._place_payload(view.place),
-            "stale_reason": view.stale_reason,
-        }
+        payload = build_video_asset_payload(view)
         return ReadMemoryResult(ok=True, ref=view.ref, payload=_selected(payload, request.fields))
 
     def _video_asset_events(self, view: VideoAssetView, scope_id: str) -> list[dict[str, object]]:
@@ -636,26 +1009,7 @@ class ReadMemory:
                 ),
             )
         asset_view = self._views.video_asset(view.video_id, scope_id=request.scope_id)
-        payload = {
-            "object_kind": "asset",
-            "source_kind": view.ref.resolved_source_kind,
-            "ref": view.ref.as_dict(),
-            "video_id": view.video_id,
-            "frame_id": view.frame_id,
-            "timestamp_sec": view.timestamp_sec,
-            "file_name": view.file_name,
-            "path": view.path,
-            "media_type": view.media_type,
-            "status": view.status,
-            "content_sha256": view.content_sha256,
-            "valid": view.valid,
-            "section": "self",
-            "root_ref": asset_view.ref.as_dict() if asset_view is not None else None,
-            "groups": [self._groups_ref(group_id) for group_id in view.group_ids],
-            "scenes": [self._scene_ref(scene_id) for scene_id in view.scene_ids],
-            "occurrences": [self._occurrence_payload(item) for item in view.occurrences],
-            "stale_reason": view.stale_reason,
-        }
+        payload = build_video_frame_payload(view, asset_view=asset_view)
         return ReadMemoryResult(ok=True, ref=view.ref, payload=_selected(payload, request.fields))
 
     def _video_frame_events(self, view: VideoFrameView, scope_id: str) -> list[dict[str, object]]:
@@ -686,85 +1040,11 @@ class ReadMemory:
 
     @staticmethod
     def _groups_ref(group_id: str) -> dict[str, object]:
-        video_id, _ = group_id.rsplit(":group:", 1) if ":group:" in group_id else ("", None)
-        return {
-            "object_kind": "event",
-            "object_id": group_id,
-            "source_kind": "video_group",
-            "root_asset_id": video_id,
-        }
+        return _video_group_ref(group_id)
 
     @staticmethod
     def _scene_ref(scene_id: str) -> dict[str, object]:
-        return {"object_kind": "event", "object_id": scene_id, "source_kind": "video_scene"}
-
-    @staticmethod
-    def _frame_payload(frame: VideoFrameView) -> dict[str, object]:
-        return {
-            "ref": frame.ref.as_dict(),
-            "frame_id": frame.frame_id,
-            "video_id": frame.video_id,
-            "timestamp_sec": frame.timestamp_sec,
-            "file_name": frame.file_name,
-            "path": frame.path,
-            "media_type": frame.media_type,
-            "status": frame.status,
-            "content_sha256": frame.content_sha256,
-            "scene_ids": list(frame.scene_ids),
-            "group_ids": list(frame.group_ids),
-            "valid": frame.valid,
-            "stale_reason": frame.stale_reason,
-        }
-
-    @staticmethod
-    def _segment_payload(segment: object) -> dict[str, object]:
-        return {
-            "segment_id": getattr(segment, "segment_id", ""),
-            "video_id": getattr(segment, "video_id", ""),
-            "audio_id": getattr(segment, "audio_id", ""),
-            "start_sec": getattr(segment, "start_sec", 0.0),
-            "end_sec": getattr(segment, "end_sec", 0.0),
-            "source_start_sec": getattr(segment, "source_start_sec", 0.0),
-            "video_start_sec": getattr(segment, "video_start_sec", 0.0),
-            "video_end_sec": getattr(segment, "video_end_sec", 0.0),
-            "text": getattr(segment, "text", ""),
-            "speaker_label": getattr(segment, "speaker_label", ""),
-            "locator": dict(getattr(segment, "locator", {})),
-        }
-
-    @staticmethod
-    def _occurrence_payload(item: object) -> dict[str, object]:
-        return {
-            "face_instance_id": getattr(item, "face_instance_id", ""),
-            "person_id": getattr(item, "person_id", ""),
-            "label": getattr(item, "label", ""),
-            "name": getattr(item, "name", ""),
-            "identity_state": getattr(item, "identity_state", ""),
-            "description": getattr(item, "description", ""),
-            "evidence_refs": list(getattr(item, "evidence_refs", ())),
-        }
-
-    @staticmethod
-    def _time_payload(time: object) -> dict[str, object]:
-        return {
-            "captured_at": _iso(getattr(time, "captured_at", None)),
-            "recorded_at": _iso(getattr(time, "recorded_at", None)),
-            "relative_start_sec": getattr(time, "relative_start_sec", None),
-            "relative_end_sec": getattr(time, "relative_end_sec", None),
-            "event_time_start": _iso(getattr(time, "event_time_start", None)),
-            "event_time_end": _iso(getattr(time, "event_time_end", None)),
-            "basis": getattr(time, "basis", "source_video_seconds"),
-        }
-
-    @staticmethod
-    def _place_payload(place: object) -> dict[str, object]:
-        return {
-            "captured_location": getattr(place, "captured_location", ""),
-            "resolved_place": getattr(place, "resolved_place", ""),
-            "scene_place": getattr(place, "scene_place", ""),
-            "precision": getattr(place, "precision", "unknown"),
-            "inherited_gps": getattr(place, "inherited_gps", False),
-        }
+        return _video_scene_ref(scene_id)
 
     # ---- 续页 -----------------------------------------------------------
 

@@ -111,8 +111,9 @@ person 只填所问事实的主体或要求出镜的人，保留原姓名或别�
 
 另外在 declaration.initial_search 里给出**可空的首搜**（与正式检索同义）：
 - 需要先找照片/视频/事件时填 query（用户问题里的实词）与 granularity；不需要首搜时 query 填空串。
-- 首搜目标是**具体原图、原视频、关键帧、图中文字、某个画面细节或物体**时，granularity=asset；
-  问**一段经历/图片事件/视频组或场景**的时间、地点、成员或整体时用 event。
+- 首搜目标是**图片原始资产、视频关键帧、图中文字、某个画面细节或物体**时，granularity=asset；
+  问**一段经历/图片事件/视频片段（组/场景）**的时间、地点、成员或整体时用 event。
+  原视频是根素材，需要原片时按 root 交付；event 返回的是片段描述，asset 返回的是图片资产或关键帧。
 - 可选 modalities 限定 image / video；可选 content_sources 限定真实来源：
   caption / ocr / tags / entities 等图片来源，视频还可用 group_description / group_ocr /
   transcript / speech / video_caption 等。省略表示按已接入模态与来源执行。
