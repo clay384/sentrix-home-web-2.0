@@ -257,9 +257,11 @@ SEARCH_OK = ToolOutcome(
         "page": 1,
         "page_size": 12,
         "has_more": False,
-        "preview": [
-            {"handle": "photo_1", "file_name": "a.jpg", "captured_at": "2017-11-05T16:44:57"},
-            {"handle": "photo_2", "file_name": "b.jpg", "captured_at": "2018-08-12T09:10:00"},
+        "objects": [
+            {"handle": "photo_1", "object_id": "asset_1", "source_kind": "image_asset",
+             "content": {"file_name": "a.jpg", "captured_at": "2017-11-05T16:44:57"}},
+            {"handle": "photo_2", "object_id": "asset_2", "source_kind": "image_asset",
+             "content": {"file_name": "b.jpg", "captured_at": "2018-08-12T09:10:00"}},
         ],
     },
 )
@@ -1045,8 +1047,9 @@ def test_compaction_drops_oldest_round_but_keeps_latest_preview(env):
     remaining = [m for m in model.calls[3] if m.role is ChatRole.TOOL]
     assert len(remaining) == 1
     # 受保护的是“最新检索结果集 preview”，不是 read_memory 的临时读取轮。
-    assert '"preview"' in remaining[0].content
-    assert '"query": "海边"' in remaining[0].content
+    retained = json.loads(remaining[0].content)
+    assert [item["object_id"] for item in retained["objects"]] == ["asset_1", "asset_2"]
+    assert retained["query"] == "海边"
     assert_tool_messages_are_paired(model.calls[3])
 
 

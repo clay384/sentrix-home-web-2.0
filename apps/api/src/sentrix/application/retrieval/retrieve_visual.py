@@ -108,12 +108,12 @@ class RetrieveVisual:
 
         limit = max(1, request.limit)
         candidates, backend, degraded, reason = self._recall(request, query, limit)
-        authoritative = self._vectors.count(space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id)
+        authoritative = self._vectors.count(space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id, scope_id=request.scope_id)
         # **方案漂移盖过索引健康度。** 索引再健康，只要库里没有一条当前方案的向量，
         # 召回出来的东西就是错的——所以这里不看 ``_recall`` 有没有已经置过 degraded，
         # 直接覆盖。详见 ``scheme_drift`` 模块注释里那次实测。
         drift = scheme_drift_reason(
-            self._vectors, space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id
+            self._vectors, space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id, scope_id=request.scope_id
         )
         if drift:
             degraded, reason = True, drift
@@ -156,7 +156,7 @@ class RetrieveVisual:
         reason = "" if status.available else status.reason
 
         if status.available and self._index is not None:
-            reason = self._staleness_reason()
+            reason = self._staleness_reason(request.scope_id)
             if not reason:
                 try:
                     hits = self._index.search(
@@ -192,14 +192,14 @@ class RetrieveVisual:
             )
         return self._index.status()
 
-    def _staleness_reason(self) -> str:
+    def _staleness_reason(self, scope_id: str | None) -> str:
         """索引条数与权威条数对不上时给出原因；对得上返回空串。"""
         assert self._index is not None
         try:
-            indexed = self._index.count(space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id)
+            indexed = self._index.count(space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id, scope_id=scope_id)
         except VectorIndexUnavailable as error:
             return str(error)
-        authoritative = self._vectors.count(space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id)
+        authoritative = self._vectors.count(space=scheme.VISUAL_SPACE, model_name=self._embedder.model_id, scope_id=scope_id)
         if indexed == 0 and authoritative > 0:
             return f"index_empty:index=0,authoritative={authoritative}"
         if indexed < authoritative:

@@ -15,9 +15,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
+from sentrix.application.memories.video_memory_view import (
+    VideoAssetView,
+    VideoFrameView,
+    VideoGroupView,
+    VideoMemoryViews,
+    VideoSceneView,
+)
 from sentrix.domain.identity.identity_policy import occurrence_label, release_name
 from sentrix.domain.identity.models import PersonOccurrenceRecord
 from sentrix.domain.identity.ports import FaceRepository
@@ -25,6 +32,7 @@ from sentrix.domain.media.memory_refs import (
     IMAGE_ASSET,
     IMAGE_EVENT_DOCUMENT,
     MAX_REDIRECT_HOPS,
+    TEXT_ASSET,
     VIDEO_ASSET,
     VIDEO_GROUP,
     VIDEO_KEYFRAME,
@@ -37,8 +45,9 @@ from sentrix.domain.media.memory_refs import (
     stable_person_label,
 )
 from sentrix.domain.media.models import Asset, MediaType, Observation
-from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.media.ports import AssetRepository, ObservationRepository
+from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
+from sentrix.domain.media.source_metadata import SourceMetadata
 from sentrix.domain.memories.events import (
     EventContentItem,
     EventCoverage,
@@ -52,13 +61,6 @@ from sentrix.domain.memories.ports import (
     EventDocumentRepository,
     EventParticipantRepository,
     EventRepository,
-)
-from sentrix.application.memories.video_memory_view import (
-    VideoAssetView,
-    VideoFrameView,
-    VideoGroupView,
-    VideoMemoryViews,
-    VideoSceneView,
 )
 from sentrix.domain.places.models import Place
 from sentrix.domain.places.ports import AssetPlaceRepository
@@ -151,6 +153,8 @@ class AssetReadView:
     occurrences: tuple[PersonOccurrenceView, ...]
     event_refs: tuple[MemoryObjectRef, ...] = ()
     stale_reason: str = ""
+    external_source_id: str = ""
+    source_metadata: SourceMetadata = field(default_factory=SourceMetadata)
 
 
 def _member_current(observation: Observation) -> tuple[str, int, str]:
@@ -236,6 +240,8 @@ class ReadMemoryViews:
             return IMAGE_ASSET
         if asset.parent_asset_id and asset.derived_kind == KEYFRAME_DERIVED_KIND:
             return VIDEO_KEYFRAME
+        if asset.media_type is MediaType.TEXT:
+            return TEXT_ASSET
         if asset.media_type is MediaType.VIDEO:
             return VIDEO_ASSET
         return IMAGE_ASSET
@@ -585,6 +591,9 @@ class ReadMemoryViews:
         reasons: list[str] = []
         if not observations:
             reasons.append("observation_missing")
+        elif asset.media_type is MediaType.TEXT:
+            if not selected.source_text:
+                reasons.append("source_text_missing")
         elif not active:
             reasons.append("observation_not_active")
         occurrences = tuple(
@@ -648,6 +657,11 @@ class ReadMemoryViews:
             object_kind=ObjectKind.ASSET,
             scope_id=effective_scope,
             object_id=asset.id,
+            source_kind=TEXT_ASSET if asset.media_type is MediaType.TEXT else "",
+            root_asset_id=asset.id if asset.media_type is MediaType.TEXT else "",
+            native_locator={"external_source_id": asset.external_source_id or asset.id}
+            if asset.media_type is MediaType.TEXT else {},
+            read_fingerprint=asset.content_sha256 if asset.media_type is MediaType.TEXT else "",
             content_sha256=asset.content_sha256,
             observation_id=selected.id if selected is not None else "",
             observation_revision=selected.revision if selected is not None else 0,
@@ -666,6 +680,8 @@ class ReadMemoryViews:
                 index_generations=stamp.index_generations,
             ),
             file_name=asset.file_name,
+            external_source_id=asset.external_source_id or asset.id,
+            source_metadata=asset.source_metadata,
             media_type=str(asset.media_type),
             captured_at=asset.captured_at,
             captured_location=asset.captured_location.as_text() if asset.captured_location else "",

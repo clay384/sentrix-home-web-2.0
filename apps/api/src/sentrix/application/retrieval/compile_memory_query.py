@@ -267,7 +267,7 @@ class MemoryQueryCompiler:
         )
 
         if request.granularity is SearchGranularity.ASSET:
-            eligible = self._asset_eligibility(compiled, scope_id=scope_id) if has_image else frozenset()
+            eligible = self._asset_eligibility(compiled, scope_id=scope_id) if has_image or MediaType.TEXT in media else frozenset()
             return self._replace(compiled, eligible_assets=eligible)
         # 视频组是事件级来源；image-only 才走图片事件文档资格。
         if has_image:
@@ -357,8 +357,7 @@ class MemoryQueryCompiler:
                 return "conflicting_media_filters"
             return unique
         unique = tuple(dict.fromkeys([*modalities, *filter_types]))
-        # 两者都省略：按本轮已接入的 image/video 执行；text/audio 仍由 unsupported 拒绝。
-        return unique or (MediaType.IMAGE, MediaType.VIDEO)
+        return unique or (MediaType.IMAGE, MediaType.VIDEO, MediaType.TEXT)
 
     # ---- 人物与资格 ------------------------------------------------------
 

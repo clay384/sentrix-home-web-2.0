@@ -63,12 +63,12 @@ class FakeVectors:
     def has_vector(self, **kwargs) -> bool:
         return False
 
-    def count(self, *, space: str, model_name: str | None = None) -> int:
+    def count(self, *, space: str, model_name: str | None = None, scope_id: str | None = None) -> int:
         return self.total if model_name is None else self.scheme_total
 
-    def search_exact(self, *, space, vector, limit, scope_id=None, model_name=None):
+    def search_exact(self, *, space, vector, limit, scope_id=None, model_name=None, source_ids=None):
         self.searches.append({"space": space, "limit": limit, "scope_id": scope_id, "model_name": model_name})
-        return self.hits[:limit]
+        return [hit for hit in self.hits if source_ids is None or hit.source_id in source_ids][:limit]
 
 
 class FakeIndex:
@@ -99,16 +99,16 @@ class FakeIndex:
             reason="" if self.available else self.reason,
         )
 
-    def count(self, *, space, model_name=None) -> int:
+    def count(self, *, space, model_name=None, scope_id=None) -> int:
         if not self.available:
             raise VectorIndexUnavailable(self.reason)
         return self.count_value
 
-    def search(self, *, space, vector, limit, scope_id=None, model_name=None):
+    def search(self, *, space, vector, limit, scope_id=None, model_name=None, source_ids=None):
         if self.fail_on_search:
             raise VectorIndexUnavailable(self.reason)
         self.searches.append({"space": space, "limit": limit, "scope_id": scope_id, "model_name": model_name})
-        return self.hits[:limit]
+        return [hit for hit in self.hits if source_ids is None or hit.source_id in source_ids][:limit]
 
 
 def hit(source_id: str, score: float) -> VectorHit:

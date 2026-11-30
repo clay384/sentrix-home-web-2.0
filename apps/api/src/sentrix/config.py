@@ -152,6 +152,7 @@ class Settings(BaseSettings):
     # **整方案切换**，不是两个槽各切各的。默认 wemm，153 不设此变量即行为不变。
     # 可选值与模型/维度见 ``domain/retrieval/scheme.py`` 的 ``SCHEMES``。
     embedding_scheme: str = "wemm"
+    wemm9b_timeout_s: float = 300.0
     # Controlled ablation for video-memory experiments. False keeps timestamp-overlap
     # ASR assignment and skips semantic cross-modal attention.
     cross_modal_attention_enabled: bool = True
@@ -251,6 +252,8 @@ class Settings(BaseSettings):
         mac = self.deployment_profile == "mac"
         if "embedding_scheme" not in self.model_fields_set:
             self.embedding_scheme = "legacy" if mac else "wemm"
+        if self.embedding_scheme == "wemm9b" and "rerank_timeout_s" not in self.model_fields_set:
+            self.rerank_timeout_s = 900.0
         if "agent_wall_time_s" not in self.model_fields_set:
             self.agent_wall_time_s = 600.0 if mac else 180.0
         if "chat_timeout_s" not in self.model_fields_set:

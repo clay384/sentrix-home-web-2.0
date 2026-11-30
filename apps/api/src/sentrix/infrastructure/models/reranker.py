@@ -130,3 +130,32 @@ class BgeSidecarReranker:
             self._failures = 0
             self._tripped_at = 0.0
             self._health_value = True
+
+
+class QwenVLSidecarReranker(BgeSidecarReranker):
+    """Read scores in input order from the Qwen3-VL sidecar."""
+
+    def __init__(self, base_url: str, *, timeout_s: float, client: httpx.Client | None = None):
+        super().__init__(base_url, timeout_s=timeout_s, model_id="Qwen/Qwen3-VL-Reranker-2B", client=client)
+
+    def _request_scores(self, query: str, documents: list[str]) -> list[float]:
+        response = self._client.post(
+            f"{self._base_url}/rerank",
+            json={
+                "model": self.model_id,
+                "query": query,
+                "documents": documents,
+            },
+        )
+        response.raise_for_status()
+        body = response.json()
+        if body.get("model") != self.model_id:
+            raise ValueError("rerank model mismatch")
+        rows = body["results"]
+        if (
+            len(rows) != len(documents)
+            or any(type(row.get("index")) is not int for row in rows)
+            or {row["index"] for row in rows} != set(range(len(documents)))
+        ):
+            raise ValueError("rerank indices must be a complete permutation")
+        return [float(row["relevance_score"]) for row in sorted(rows, key=lambda row: row["index"])]

@@ -151,6 +151,15 @@ def reset_request_budget(token: Token[RequestBudget | None]) -> None:
     _current.reset(token)
 
 
+def model_observation_timeout(timeout: float) -> float:
+    """Waiting on an existing model request spends wall time but no additional call."""
+    budget = _current.get()
+    if budget is None:
+        return timeout
+    reserve_s = 0 if _final.get() else budget.final_reserve_s
+    return min(timeout, max(0.0, budget.deadline - time.monotonic() - reserve_s))
+
+
 def admit_model_attempt(timeout: float, *, kind: str = "chat") -> float:
     budget = _current.get()
     return timeout if budget is None else budget.admit_model(timeout, kind=kind, final=_final.get())

@@ -168,6 +168,8 @@ class ImportRequest:
     external_source_id: str | None = None
     source_timestamp: str | None = None
     source_metadata: SourceMetadata = field(default_factory=SourceMetadata)
+    # Capture date supplied by a registered source when the file has no embedded date.
+    source_capture_time: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,8 +338,10 @@ class ImportAssets:
         # 不传就退化成「只入库、不建场景」——正是 S8a 的行为，测试与不需要视频
         # 场景的调用方都不必构造它。
         video_scene_extractor: Callable[[str], VideoSceneExtraction | int] | None = None,
+        verify_scope_embedding: Callable[[str], None] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._verify_scope_embedding = verify_scope_embedding
         self._assets = assets
         self._observations = observations
         self._storage = storage
@@ -393,6 +397,8 @@ class ImportAssets:
         这一步留在主线程的理由与提交一样：它写库，而且「先到先落库」决定了
         ``find_by_hash`` 的去重结果。
         """
+        if self._verify_scope_embedding:
+            self._verify_scope_embedding(request.scope_id)
         media_type = request.media_type or MediaType.from_upload(request.content_type, request.file_name)
         source_time = self._text_source_time(request, media_type)
 
@@ -499,6 +505,9 @@ class ImportAssets:
             source = video_probe.metadata.creation_source or "video_metadata"
         if audio_probe is not None and audio_probe.metadata is not None:
             source = audio_probe.metadata.creation_source or "audio_metadata"
+        if captured_at is None and request.source_capture_time:
+            captured_at = datetime.fromisoformat(request.source_capture_time)
+            source = "external_source"
         provenance = CaptureTime(
             raw=details.captured_at_raw
             or request.source_timestamp
@@ -522,8 +531,10 @@ class ImportAssets:
         if media_type in {MediaType.IMAGE, MediaType.VIDEO} and self._address_reader is not None:
             embedded = self._address_reader(stored_path)
             # 地址冲突不再删文件/报错：合法资产照常入库，两个候选各自留证据，详情页待裁决。
-            if not source_metadata.precise_address:
-                source_metadata = embedded
+            if not source_metadata.precise_address and embedded.precise_address:
+                source_metadata = replace(source_metadata, precise_address=embedded.precise_address,
+                                          address_source=embedded.address_source,
+                                          address_source_sha256=embedded.address_source_sha256)
         asset = Asset(
             id=asset_id,
             scope_id=request.scope_id,
@@ -698,6 +709,8 @@ class ImportAssets:
         这里只读取 stage 已保存的视频 probe，不重复 ffprobe/转码；因此显式流水线的
         关键帧、记忆构建阶段不会把资产导入耗时再算一遍。
         """
+        if self._verify_scope_embedding:
+            self._verify_scope_embedding(asset.scope_id)
         video_probe = (
             self._video_repository.probe(asset.id)
             if asset.media_type is MediaType.VIDEO and self._video_repository is not None

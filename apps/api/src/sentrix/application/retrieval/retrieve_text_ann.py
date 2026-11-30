@@ -125,14 +125,14 @@ class RetrieveTextAnn:
             # 再做资产映射过滤，避免「先 top-k 再筛」把合格候选挤掉。
             fetch = max(fetch, ELIGIBLE_SCAN_LIMIT)
         candidates = self._recall(request.scope_id, query, fetch, request.eligible_asset_ids)
-        authoritative = self._vectors.count(space=scheme.SEMANTIC_SPACE, model_name=self._embedder.model_id)
+        authoritative = self._vectors.count(space=scheme.SEMANTIC_SPACE, model_name=self._embedder.model_id, scope_id=request.scope_id)
         # 文本通道写**两个** space，所以两个都要看：只查 semantic 的话，episodic 侧
         # 单独漂移会漏过去。
         drift = next(
             (
                 found
                 for found in (
-                    scheme_drift_reason(self._vectors, space=space, model_name=self._embedder.model_id)
+                    scheme_drift_reason(self._vectors, space=space, model_name=self._embedder.model_id, scope_id=request.scope_id)
                     for space in SPACES
                 )
                 if found

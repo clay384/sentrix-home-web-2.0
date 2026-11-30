@@ -52,14 +52,14 @@ class ChannelStatus(StrEnum):
 
 SEARCH_PROTOCOL_VERSION = "image-search-v1"
 #: 排序协议版本。续页令牌绑定它；协议变更后旧令牌必须报 continuation_stale。
-RANKING_PROTOCOL_VERSION = "unified-rrf-v1"
+RANKING_PROTOCOL_VERSION = "unified-rrf-v2"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 #: 本轮接入的模态。``image`` 是原始图片，``video`` 含原视频及其帧/组/转写。
-#: 未列出的类型（text/audio）明确拒绝，不返回空。
-SUPPORTED_MODALITIES = frozenset({"image", "video"})
+#: 未列出的类型（例如 audio）明确拒绝，不返回空。
+SUPPORTED_MODALITIES = frozenset({"image", "video", "text"})
 #: 省略 modalities 时按已接入模态执行。
-DEFAULT_MODALITIES = ("image", "video")
+DEFAULT_MODALITIES = ("image", "video", "text")
 SUPPORTED_GRANULARITIES = frozenset({"event", "asset"})
 SUPPORTED_MATCH = frozenset({"semantic", "exact"})
 SUPPORTED_CONDITION_SCOPES = frozenset({"same_asset", "event_members", "same_segment"})
@@ -237,7 +237,7 @@ class SearchRequest:
     timezone: str = ""
 
     def __post_init__(self) -> None:
-        if not self.query.strip() and self.filters.empty:
+        if not self.query.strip() and self.filters.empty and not self.modalities:
             raise ValueError("query 与所有筛选条件都为空")
         if not 1 <= self.limit <= MAX_LIMIT:
             raise ValueError(f"limit 需在 1-{MAX_LIMIT} 之间")
@@ -273,6 +273,8 @@ class SearchRequest:
         for modality in (*self.modalities, *self.filters.media_types):
             if modality not in SUPPORTED_MODALITIES:
                 problems.append(f"unsupported_modality:{modality}")
+        if resolved == ("text",) and self.granularity is SearchGranularity.EVENT:
+            problems.append("unsupported_text_event:use_asset")
         if self.condition_scope is ConditionScope.SAME_SEGMENT:
             if self.granularity is SearchGranularity.ASSET:
                 problems.append("unsupported_condition_scope:same_segment_requires_event")

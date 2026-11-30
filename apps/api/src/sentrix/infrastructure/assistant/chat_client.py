@@ -39,6 +39,7 @@ import random
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -50,10 +51,11 @@ from sentrix.domain.assistant.ports import (
     OutputTruncatedError,
     PromptTooLongError,
 )
-from sentrix.domain.assistant.request_budget import admit_model_attempt
-from sentrix.domain.assistant.request_context import output_budget_override, request_slot
+from sentrix.domain.assistant.request_budget import admit_model_attempt, model_observation_timeout
+from sentrix.domain.assistant.request_context import output_budget_override, request_slot, turn_identity
 from sentrix.domain.assistant.tools import ToolSpec, openai_tools
 from sentrix.infrastructure.assistant.model_endpoint import FixedModelName, ServedModel
+from sentrix.infrastructure.assistant.model_receipts import UnresolvedReceipt, post_with_receipt
 from sentrix.infrastructure.models.gateway import model_auth_headers
 
 log = logging.getLogger("sentrix.assistant.chat_client")
@@ -617,6 +619,7 @@ class OpenAIChatModel:
             raise ModelServiceError(
                 f"模型响应结构不可识别：{response.text[:200]}",
                 diagnostics={
+                    **response.extensions.get("diagnostics", {}),
                     "error_category": "response_json_invalid",
                     "http_status": response.status_code,
                     "request_sent": True,
@@ -815,16 +818,45 @@ class OpenAIChatModel:
         max_attempts = max(1, int(self._retry.get("max_attempts", 1)))
         retry_status = set(self._retry.get("retry_on_status") or (429, 500, 502, 503, 504, 529))
         attempts = 0
+        receipt_dir = self._retry.get("receipt_directory")
+        turn_id = turn_identity.get()
         while True:
-            request_timeout = admit_model_attempt(self._timeout_s)
             attempts += 1
             try:
-                with httpx.Client(timeout=request_timeout) as client:
-                    response = client.post(
-                        f"{self._base_url}/chat/completions",
-                        json=payload,
+                if receipt_dir and turn_id:
+                    provider_timeout = max(self._timeout_s, float(self._retry.get("provider_timeout_s", 900)))
+                    response = post_with_receipt(
+                        Path(receipt_dir),
+                        turn_id=turn_id,
+                        url=f"{self._base_url}/chat/completions",
+                        payload=payload,
                         headers=model_auth_headers(self._api_key),
+                        wait_s=model_observation_timeout(provider_timeout),
+                        provider_s=provider_timeout,
+                        attempt=attempts,
+                        admit=lambda timeout=provider_timeout: admit_model_attempt(timeout),
                     )
+                else:
+                    request_timeout = admit_model_attempt(self._timeout_s)
+                    with httpx.Client(timeout=request_timeout) as client:
+                        response = client.post(
+                            f"{self._base_url}/chat/completions",
+                            json=payload,
+                            headers=model_auth_headers(self._api_key),
+                        )
+            except UnresolvedReceipt as error:
+                raise ModelServiceError(
+                    f"云端模型请求尚无可确认结果（{error.receipt_id}，{error.state}）",
+                    diagnostics={
+                        **diagnostics,
+                        "error_category": "model_receipt_hold",
+                        "receipt_id": error.receipt_id,
+                        "receipt_state": error.state,
+                        "provider_error": error.provider_error,
+                        "request_sent": None,
+                        "attempts": attempts,
+                    },
+                ) from error
             except httpx.HTTPError as error:
                 retryable = isinstance(error, (httpx.TimeoutException, httpx.TransportError))
                 if retryable and attempts < max_attempts:
@@ -841,6 +873,13 @@ class OpenAIChatModel:
                         "attempts": attempts,
                     },
                 ) from error
+            if response.extensions.get("sentrix_receipt"):
+                diagnostics.update(
+                    receipt_id=response.extensions["sentrix_receipt"],
+                    receipt_state="received",
+                    receipt_replayed=response.extensions["receipt_replayed"],
+                    provider_request_id=response.headers.get("x-request-id") or response.headers.get("request-id"),
+                )
             response.extensions["diagnostics"] = {**diagnostics, "attempts": attempts}
             if response.status_code in retry_status and attempts < max_attempts:
                 if self._is_insufficient_quota(response):

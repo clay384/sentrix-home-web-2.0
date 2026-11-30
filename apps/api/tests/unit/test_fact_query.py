@@ -130,14 +130,16 @@ def test_media_is_checked_before_the_group():
 # ---- 媒体 -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("media", ["audio", "text", "pdf"])
+@pytest.mark.parametrize("media", ["audio", "pdf"])
 def test_unsupported_media_is_rejected(media):
-    """``audio`` / ``text`` 是契约层认得的媒体类型，**但结构化统计不认**——
-    1.0 的 ``_STRUCTURED_FACT_FILTERS`` 只放 image / video，2.0 照旧。
-    让它们通过会让 SQL 里出现一个永远匹配不到的值，而结果只是「0 张」。"""
+    """尚未支持的媒体不能被静默当成零条记忆。"""
     result = parse(operation="count", subject="asset", filters={"media": media})
 
     assert result == FactRejection("unsupported_filter", "unsupported_media")
+
+
+def test_count_document_assets_accepts_text():
+    assert request(filters={"media": "text"}).media == "text"
 
 
 def test_an_empty_media_is_not_an_error():

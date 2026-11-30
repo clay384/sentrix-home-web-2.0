@@ -334,6 +334,31 @@ class SqliteMediaDeletionRepository:
             db.execute(f"DELETE FROM memory_vectors WHERE source_type='asset' AND source_id IN ({a})", assets)
             db.execute(f"DELETE FROM text_vectors WHERE source_type='asset' AND source_id IN ({a})", assets)
             db.execute(f"DELETE FROM asset_places WHERE asset_id IN ({a})", assets)
+            # Observation <-> build is a bidirectional FK. Remove field evidence and
+            # break this link before deleting either owner, including derived video frames.
+            for kind, owner_ids in (
+                ("asset", assets),
+                ("observation", observations),
+                ("face_instance", faces),
+            ):
+                if owner_ids:
+                    db.execute(
+                        "DELETE FROM memory_evidence WHERE scope_id = ? AND owner_kind = ? "
+                        f"AND owner_id IN ({_slots(owner_ids)})",
+                        (scope, kind, *owner_ids),
+                    )
+            owned_builds = f"SELECT id FROM observation_builds WHERE asset_id IN ({a})"
+            db.execute(f"DELETE FROM memory_evidence WHERE build_id IN ({owned_builds})", assets)
+            db.execute(
+                f"UPDATE observations SET active_build_id=NULL WHERE active_build_id IN ({owned_builds})",
+                assets,
+            )
+            db.execute(
+                f"UPDATE person_appearance_evidence SET source_build_id=NULL WHERE source_build_id IN ({owned_builds})",
+                assets,
+            )
+            db.execute(f"DELETE FROM memory_build_tasks WHERE asset_id IN ({a})", assets)
+            db.execute(f"DELETE FROM observation_builds WHERE asset_id IN ({a})", assets)
             if observations:
                 db.execute(f"DELETE FROM observations WHERE id IN ({o})", observations)
             db.execute(f"DELETE FROM assets WHERE id IN ({a})", assets)

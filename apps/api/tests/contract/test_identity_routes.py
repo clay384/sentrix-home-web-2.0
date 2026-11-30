@@ -678,10 +678,10 @@ def _forbid_appearance_in_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ObserveAppearance, "__call__", boom)
 
 
-def test_batch_confirm_queues_appearance_sampling_instead_of_running_it(
+def test_batch_confirm_reuses_ingested_appearance_without_new_sampling(
     identity_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """2026-11-20：确认一个出现在 16 个事件里的人，请求里串行调 18 次视觉模型、196 秒。"""
+    """v3 builds face descriptions at intake. Confirming a name schedules graph sync only."""
     _forbid_appearance_in_request(monkeypatch)
     add_entity(identity_client, "ent_ok", name="待确认人物簇 · cluster_1")
     add_cluster(identity_client, "cluster_ok", entity_id="ent_ok", member_count=1)
@@ -693,10 +693,10 @@ def test_batch_confirm_queues_appearance_sampling_instead_of_running_it(
 
     assert response.status_code == 200
     assert response.json()["count"] == 1
-    assert identity_client.app.state.container.person_appearance_jobs.status("ent_ok") == "pending"
+    assert identity_client.app.state.container.person_appearance_jobs.status("ent_ok") is None
 
 
-def test_merging_people_queues_appearance_sampling_instead_of_running_it(
+def test_merging_people_reuses_ingested_appearance_without_new_sampling(
     identity_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ):
     _forbid_appearance_in_request(monkeypatch)
@@ -712,7 +712,7 @@ def test_merging_people_queues_appearance_sampling_instead_of_running_it(
     )
 
     assert response.status_code == 200
-    assert identity_client.app.state.container.person_appearance_jobs.status("ent_a") == "pending"
+    assert identity_client.app.state.container.person_appearance_jobs.status("ent_a") is None
 
 
 def test_batch_confirm_with_no_items_is_422(identity_client: TestClient):
@@ -1703,6 +1703,12 @@ def test_compound_search_uses_confirmed_mentions_scope_and_date(identity_client,
                 "INSERT INTO entity_mentions (id,entity_id,observation_id,created_at) VALUES(?,?,?,?)",
                 (f"{observation}-{person}", person, observation, NOW),
             )
+    # The SQL fixture bypasses import, so publish its observations to the same lexical index
+    # that normal image processing updates before the Agent searches by caption.
+    for observation_id in ("obs_1", "only_one", "out_of_date"):
+        observation = container.observation_repository.get(observation_id)
+        assert observation is not None
+        container.lexical_index.refresh_from_observation(observation)
     toolbox = build_run_turn(container)._toolbox
     now = datetime.now(UTC)
     need = EvidenceRequirement(

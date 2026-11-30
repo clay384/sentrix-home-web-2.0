@@ -32,6 +32,7 @@ IMAGE_EVENT_DOCUMENT = "image_event_document"
 VIDEO_GROUP = "video_group"
 VIDEO_SCENE = "video_scene"
 IMAGE_ASSET = "image_asset"
+TEXT_ASSET = "text_asset"
 VIDEO_ASSET = "video_asset"
 VIDEO_KEYFRAME = "video_keyframe"
 
@@ -41,12 +42,13 @@ SOURCE_KINDS = frozenset(
         VIDEO_GROUP,
         VIDEO_SCENE,
         IMAGE_ASSET,
+        TEXT_ASSET,
         VIDEO_ASSET,
         VIDEO_KEYFRAME,
     }
 )
 EVENT_SOURCE_KINDS = frozenset({IMAGE_EVENT_DOCUMENT, VIDEO_GROUP, VIDEO_SCENE})
-ASSET_SOURCE_KINDS = frozenset({IMAGE_ASSET, VIDEO_ASSET, VIDEO_KEYFRAME})
+ASSET_SOURCE_KINDS = frozenset({IMAGE_ASSET, TEXT_ASSET, VIDEO_ASSET, VIDEO_KEYFRAME})
 VIDEO_SOURCE_KINDS = frozenset({VIDEO_GROUP, VIDEO_SCENE, VIDEO_ASSET, VIDEO_KEYFRAME})
 #: 需要根资产才能定位的来源。视频组/场景/关键帧不能脱离源视频解释。
 ROOTED_SOURCE_KINDS = frozenset({VIDEO_GROUP, VIDEO_SCENE, VIDEO_KEYFRAME})

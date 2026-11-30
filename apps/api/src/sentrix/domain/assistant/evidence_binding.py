@@ -539,6 +539,11 @@ def _read_memory_facts(record: ToolCallRecord) -> list[Fact]:
     handle = _text(record.observation.get("ref", {}).get("object_id")) if isinstance(
         record.observation.get("ref"), Mapping
     ) else ""
+    if payload.get("media_type") == "text" and _text(payload.get("text")):
+        facts.append(Fact(
+            fact_type="source_text", value_type=RequirementValueType.DESCRIPTION,
+            value=payload["text"], provenance=record.call_id,
+        ))
     returned = record.observation.get("returned_asset_ids")
     if isinstance(returned, (list, tuple)) and returned:
         facts.append(

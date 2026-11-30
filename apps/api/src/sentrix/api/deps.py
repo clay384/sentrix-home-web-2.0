@@ -22,6 +22,7 @@ _EXPERIENCE_DENIED: tuple[tuple[str | None, str], ...] = (
     (None, "/api/v1/diagnostics"),
     (None, "/api/v1/memory-graph"),
     (None, "/api/v1/search"),
+    (None, "/api/v1/memory"),
     (None, "/api/v1/knowledge"),
     (None, "/api/v1/entity-groups"),
     (None, "/api/v1/entities"),

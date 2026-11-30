@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -11,16 +13,18 @@ from sentrix.domain.media.import_jobs import (
     IdempotencyConflict,
     ImportJob,
     ImportJobStage,
+    ScopeEmbeddingConflict,
     UploadBusy,
     UploadQuotaExceeded,
 )
+from sentrix.domain.media.source_metadata import SourceMetadata
 from sentrix.infrastructure.persistence.database import Database
 
 _COLUMNS = (
     "id, asset_id, scope_id, receive_seq, file_name, media_type, content_sha256, "
     "size_bytes, status, stage, attempts, lease_expires_at, fence, next_retry_at, "
     "error_category, error_message, idempotency_key, accepted_at, updated_at, "
-    "completed_items, failed_items, original_path"
+    "completed_items, failed_items, original_path, external_source_id, source_timestamp, source_metadata"
 )
 
 
@@ -118,26 +122,109 @@ class SqliteImportJobRepository:
 
     # ---- 接收确认 -----------------------------------------------------------
 
+    @staticmethod
+    def _binding(connection: sqlite3.Connection, scope_id: str) -> str | None:
+        row = connection.execute(
+            "SELECT embedding_identity FROM memory_scope_embedding_bindings WHERE scope_id = ?",
+            (scope_id,),
+        ).fetchone()
+        return row["embedding_identity"] if row else None
+
+    @staticmethod
+    def _has_material(connection: sqlite3.Connection, scope_id: str) -> bool:
+        return bool(
+            connection.execute(
+                "SELECT EXISTS(SELECT 1 FROM assets WHERE scope_id = ?) OR "
+                "EXISTS(SELECT 1 FROM import_jobs WHERE scope_id = ?)",
+                (scope_id, scope_id),
+            ).fetchone()[0]
+        )
+
+    def scope_embedding(self, scope_id: str) -> tuple[str, str | None]:
+        with self._database.connect() as connection:
+            binding = self._binding(connection, scope_id)
+            if binding is not None:
+                return "bound", binding
+            return ("legacy_unbound" if self._has_material(connection, scope_id) else "empty"), None
+
+    def verify_scope_embedding(self, scope_id: str, embedding_identity: str) -> None:
+        with self._database.connect() as connection:
+            binding = self._binding(connection, scope_id)
+            if binding is not None and binding != embedding_identity:
+                raise ScopeEmbeddingConflict(
+                    "scope_embedding_mismatch: use the pinned model or a fresh scope"
+                )
+
+    def prepare_scope_embedding(self, scope_id: str, embedding_identity: str) -> None:
+        """Guard workers and synchronous imports, including the first write to an empty scope."""
+        with self._database.connect() as connection:
+            binding = self._binding(connection, scope_id)
+            if binding is not None:
+                if binding != embedding_identity:
+                    raise ScopeEmbeddingConflict(
+                        "scope_embedding_mismatch: use the pinned model or a fresh scope"
+                    )
+                return
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._bind_scope(connection, scope_id, embedding_identity, reject_legacy=False)
+
+    def _bind_scope(
+        self, connection: sqlite3.Connection, scope_id: str, identity: str | None, *, reject_legacy: bool
+    ) -> None:
+        binding = self._binding(connection, scope_id)
+        if binding is not None:
+            if binding != identity:
+                raise ScopeEmbeddingConflict(
+                    "scope_embedding_mismatch: use the pinned model or a fresh scope"
+                )
+            return
+        if identity is None:
+            return
+        if self._has_material(connection, scope_id):
+            if reject_legacy:
+                raise ScopeEmbeddingConflict(
+                    "legacy_scope_unbound: rebuild existing material into a fresh scope"
+                )
+            return
+        connection.execute(
+            "INSERT INTO memory_scope_embedding_bindings(scope_id, embedding_identity) VALUES (?, ?)",
+            (scope_id, identity),
+        )
+
     def accept(
         self,
         job: ImportJob,
         *,
         reservation_id: str | None,
         quota_bytes: int,
+        embedding_identity: str | None = None,
     ) -> tuple[ImportJob, bool]:
         with self._database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                # Check even identical receipts. Restarting a client cannot change a scope's vector space.
+                self._bind_scope(
+                    connection, job.scope_id, embedding_identity, reject_legacy=bool(job.external_source_id)
+                )
                 existing = connection.execute(
                     f"SELECT {_COLUMNS} FROM import_jobs WHERE idempotency_key = ?",
                     (job.idempotency_key,),
                 ).fetchone()
                 if existing is not None:
+                    if (
+                        existing["content_sha256"] != job.content_sha256
+                        or existing["scope_id"] != job.scope_id
+                        or existing["external_source_id"] != job.external_source_id
+                        or existing["source_timestamp"] != job.source_timestamp
+                        or (job.external_source_id and existing["media_type"] != job.media_type)
+                        or SourceMetadata.from_dict(json.loads(existing["source_metadata"]))
+                        != job.source_metadata
+                    ):
+                        raise IdempotencyConflict("idempotency key reused for different content")
                     if reservation_id is not None:
                         connection.execute("DELETE FROM upload_reservations WHERE id = ?", (reservation_id,))
                     connection.commit()
-                    if str(existing["content_sha256"]) != job.content_sha256:
-                        raise IdempotencyConflict("idempotency key reused for different content")
                     return _job(existing), False
 
                 original = _unique_original_bytes(connection, (job.original_path, job.size_bytes))
@@ -161,8 +248,9 @@ class SqliteImportJobRepository:
                         content_sha256, size_bytes, status, stage, attempts,
                         lease_expires_at, fence, next_retry_at, error_category,
                         error_message, idempotency_key, accepted_at, updated_at,
-                        completed_items, failed_items, original_path
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, '', '', ?, ?, ?, 0, 0, ?)
+                        completed_items, failed_items, original_path,
+                        external_source_id, source_timestamp, source_metadata
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, '', '', ?, ?, ?, 0, 0, ?, ?, ?, ?)
                     """,
                     (
                         job.id,
@@ -180,6 +268,9 @@ class SqliteImportJobRepository:
                         job.accepted_at.isoformat(),
                         job.updated_at.isoformat(),
                         job.original_path,
+                        job.external_source_id,
+                        job.source_timestamp,
+                        json.dumps(job.source_metadata.to_dict(), ensure_ascii=False),
                     ),
                 )
             except BaseException:
@@ -197,6 +288,30 @@ class SqliteImportJobRepository:
         with self._database.connect() as connection:
             row = connection.execute(f"SELECT {_COLUMNS} FROM import_jobs WHERE id = ?", (job_id,)).fetchone()
         return _job(row) if row is not None else None
+
+    def source_ids(self, scope_id: str, asset_id: str) -> list[str]:
+        with self._database.connect() as connection:
+            rows = connection.execute(
+                "SELECT external_source_id FROM import_jobs WHERE scope_id = ? AND asset_id = ? "
+                "AND external_source_id <> '' ORDER BY receive_seq", (scope_id, asset_id)
+            )
+            return [str(row[0]) for row in rows]
+
+    def scope_source_inventory(self, scope_id: str) -> tuple[int, str]:
+        """Hash live, same-scope external IDs in UTF-8 byte order, each terminated by LF."""
+        digest = hashlib.sha256()
+        count = 0
+        with self._database.connect() as connection:
+            for row in connection.execute(
+                "SELECT j.external_source_id FROM import_jobs j "
+                "JOIN assets a ON a.id = j.asset_id AND a.scope_id = j.scope_id "
+                "WHERE j.scope_id = ? AND j.external_source_id <> '' "
+                "ORDER BY j.external_source_id COLLATE BINARY",
+                (scope_id,),
+            ):
+                count += 1
+                digest.update(row[0].encode("utf-8") + b"\n")
+        return count, digest.hexdigest()
 
     def list_for_scope(self, scope_id: str | None, *, limit: int = 200) -> list[ImportJob]:
         sql = f"SELECT {_COLUMNS} FROM import_jobs"
@@ -668,4 +783,7 @@ def _job(row: sqlite3.Row) -> ImportJob:
         completed_items=int(row["completed_items"]),
         failed_items=int(row["failed_items"]),
         original_path=str(row["original_path"]),
+        external_source_id=str(row["external_source_id"]),
+        source_timestamp=str(row["source_timestamp"]),
+        source_metadata=SourceMetadata.from_dict(json.loads(row["source_metadata"])),
     )

@@ -60,7 +60,7 @@ class FakeVectors:
         self.queried.append(space)
         return list(self.by_space.get(space, []))[:limit]
 
-    def count(self, *, space: str, model_name=None) -> int:
+    def count(self, *, space: str, model_name=None, scope_id=None) -> int:
         if model_name is None:
             return len(self.by_space.get(space, [])) + self.foreign.get(space, 0)
         return len(self.by_space.get(space, []))

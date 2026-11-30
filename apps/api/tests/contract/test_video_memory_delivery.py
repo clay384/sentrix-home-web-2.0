@@ -24,14 +24,13 @@ from sentrix.application.memories.video_memory_view import (
     VideoFrameView,
     VideoGroupCaptionView,
     VideoGroupView,
+    VideoMemoryViews,
     VideoObservationView,
     VideoOccurrenceView,
     VideoPlaceView,
     VideoSceneView,
     VideoTimeView,
 )
-from sentrix.domain.media.memory_refs import ReadViewStamp
-from sentrix.domain.memories.events import EventCoverage, EventPlaceProjection, EventTimeProjection
 from sentrix.domain.assistant.evidence_ledger import (
     EvidenceLedger,
     EvidenceRequirement,
@@ -41,8 +40,9 @@ from sentrix.domain.assistant.evidence_ledger import (
 from sentrix.domain.assistant.profile import DEFAULT_PROFILE
 from sentrix.domain.assistant.result_set import ResultSet
 from sentrix.domain.assistant.task_state import TaskState, ToolCallRecord
-from sentrix.domain.media.memory_refs import MemoryObjectRef, ObjectKind
+from sentrix.domain.media.memory_refs import MemoryObjectRef, ObjectKind, ReadViewStamp
 from sentrix.domain.media.models import Asset, AssetStatus, MediaType
+from sentrix.domain.memories.events import EventCoverage, EventPlaceProjection, EventTimeProjection
 from sentrix.domain.retrieval.memory_search import SearchHit
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -680,10 +680,8 @@ def _group_view() -> VideoGroupView:
         time=_video_time(),
         place=_video_place(),
         read_fingerprint="fp-group",
-        content_items=(
-            VideoContentItemView(
-                text="沙滩排球 sunsetball", group_id=GROUP, source="group_caption"
-            ),
+        content_items=VideoMemoryViews._group_content_items(
+            {"group_id": GROUP, "caption": "沙滩排球 sunsetball", "short_caption": "海边玩球"}, (frame,)
         ),
     )
 
@@ -957,7 +955,10 @@ class _ImageReadViews:
     def __init__(self) -> None:
         stamp = ReadViewStamp(view_version="v", authority_fingerprint="")
         self.event_view = EventReadView(
-            ref=_ref(ObjectKind.EVENT, "evt_img", "image_event_document"),
+            ref=MemoryObjectRef(
+                object_kind=ObjectKind.EVENT, scope_id=SCOPE, object_id="evt_img",
+                source_kind="image_event_document", document_id="doc_img", document_revision=1,
+            ),
             stamp=stamp,
             title="婚礼",
             event_type="wedding",

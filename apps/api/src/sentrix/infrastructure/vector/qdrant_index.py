@@ -43,6 +43,14 @@ def _safe(value: str, limit: int = 24) -> str:
     return (text or "default")[:limit]
 
 
+def _model_key(model_name: str) -> str:
+    # Keep historical collection names. Signed model spaces must retain the full revision on disk.
+    name, sep, revision = model_name.rpartition("@")
+    if sep and re.fullmatch(r"[0-9a-f]{64}", revision):
+        return f"{_safe(name)}_{revision}"
+    return _safe(model_name)
+
+
 class QdrantVectorIndex:
     def __init__(self, path: Path, prefix: str = DEFAULT_PREFIX) -> None:
         self.path = Path(path)
@@ -241,7 +249,7 @@ class QdrantVectorIndex:
     # ---- 内部 ------------------------------------------------------------
 
     def _collection(self, space: str, model_name: str, dimension: int) -> str:
-        return f"{self.prefix}_{_safe(space)}_{dimension}_{_safe(model_name)}"
+        return f"{self.prefix}_{_safe(space)}_{dimension}_{_model_key(model_name)}"
 
     def _collection_prefix(self, space: str) -> str:
         return f"{self.prefix}_{_safe(space)}_"
@@ -256,7 +264,7 @@ class QdrantVectorIndex:
         prefix = self._collection_prefix(space)
         names = [item.name for item in client.get_collections().collections if item.name.startswith(prefix)]
         if model_name:
-            suffix = f"_{_safe(model_name)}"
+            suffix = f"_{_model_key(model_name)}"
             names = [name for name in names if name.endswith(suffix)]
         if dimension is not None:
             marker = f"_{dimension}_"

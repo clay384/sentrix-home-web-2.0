@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
+
+from sentrix.domain.media.source_metadata import SourceMetadata
 
 
 class ImportJobStatus(StrEnum):
@@ -73,6 +75,9 @@ class ImportJob:
     completed_items: int = 0
     failed_items: int = 0
     original_path: str = ""
+    external_source_id: str = ""
+    source_timestamp: str = ""
+    source_metadata: SourceMetadata = field(default_factory=SourceMetadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +99,10 @@ class UploadQuotaExceeded(Exception):
 
 class UploadBusy(Exception):
     """同一用户在传文件达到并发上限。"""
+
+
+class ScopeEmbeddingConflict(Exception):
+    """A scope has a different pinned vector space or unverified legacy material."""
 
 
 class IdempotencyConflict(Exception):
@@ -122,9 +131,20 @@ class ImportJobRepository(Protocol):
         *,
         reservation_id: str | None,
         quota_bytes: int,
+        embedding_identity: str | None = None,
     ) -> tuple[ImportJob, bool]: ...
 
+    def scope_embedding(self, scope_id: str) -> tuple[str, str | None]: ...
+
+    def verify_scope_embedding(self, scope_id: str, embedding_identity: str) -> None: ...
+
+    def prepare_scope_embedding(self, scope_id: str, embedding_identity: str) -> None: ...
+
     def get(self, job_id: str) -> ImportJob | None: ...
+
+    def source_ids(self, scope_id: str, asset_id: str) -> list[str]: ...
+
+    def scope_source_inventory(self, scope_id: str) -> tuple[int, str]: ...
 
     def list_for_scope(self, scope_id: str | None, *, limit: int = 200) -> list[ImportJob]: ...
 

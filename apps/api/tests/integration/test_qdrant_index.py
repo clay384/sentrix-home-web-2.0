@@ -111,6 +111,15 @@ def test_models_do_not_share_a_collection(index: QdrantVectorIndex):
     assert index.count(space="visual", model_name="ViT-B-32") == 1
 
 
+def test_wemm_versions_remain_separate_after_collection_name_normalization(index):
+    old = "tencent/WeMM-Embedding-9B@" + "a" * 64
+    new = "tencent/WeMM-Embedding-9B@" + "b" * 64
+    index.upsert([record("old", model_name=old), record("new", model_name=new)])
+    hits = index.search(space="visual", vector=(1.0,) * DIM, limit=5, model_name=new)
+    assert [hit.source_id for hit in hits] == ["new"]
+    assert index.count(space="visual", model_name=old) == 1
+
+
 def test_dimension_changes_the_collection(index: QdrantVectorIndex):
     index.upsert([record("asset_768", (1.0,) * DIM)])
     index.upsert([record("asset_1024", (1.0,) * 8)])

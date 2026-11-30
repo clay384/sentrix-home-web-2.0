@@ -32,6 +32,8 @@ WEMM_MODEL = "tencent/WeMM-Embedding-2B"
 # 默认走满维；用户验证 wemm 效果时用的就是这个配置。MRL 截断（64..1024）是
 # 一个可选的省空间手段，但它会改变向量，**换截断档等同于换模型**，要伴随重建。
 WEMM_DIMENSION = 2048
+WEMM9B_MODEL = "tencent/WeMM-Embedding-9B"
+WEMM9B_DIMENSION = 4096
 
 # ---- 两个槽：W1 起由同一个模型服务 ------------------------------------------------
 IMAGE_EMBEDDER = "wemm"
@@ -93,6 +95,16 @@ SCHEMES: Mapping[str, EmbeddingScheme] = {
         text_model=WEMM_MODEL,
         visual_dimension=WEMM_DIMENSION,
         text_dimension=WEMM_DIMENSION,
+        unified=True,
+    ),
+    "wemm9b": EmbeddingScheme(
+        name="wemm9b",
+        visual_embedder="wemm",
+        text_embedder="wemm",
+        visual_model=WEMM9B_MODEL,
+        text_model=WEMM9B_MODEL,
+        visual_dimension=WEMM9B_DIMENSION,
+        text_dimension=WEMM9B_DIMENSION,
         unified=True,
     ),
     "legacy": EmbeddingScheme(

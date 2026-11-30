@@ -25,6 +25,7 @@ from sentrix.application.media.extract_video_scenes import ExtractVideoScenes, V
 from sentrix.application.media.import_assets import ImportAssets, ImportResult, StagedImport
 from sentrix.application.media.index_place import IndexAssetPlace
 from sentrix.application.media.maintain_entities import MaintainObservationEntities
+from sentrix.application.media.model_call_ledger import ModelCallLedger
 from sentrix.application.media.observe_asset import ObserveAsset
 from sentrix.application.memories.assign_events import (
     AssignEvents,
@@ -37,12 +38,12 @@ from sentrix.application.memories.maintain_facts import MaintainFacts
 from sentrix.application.memories.publish_event_document import PublishEventDocument
 from sentrix.application.memories.summarize_event import SummarizeEvent
 from sentrix.application.memories.sync_corrections import ReindexCorrectedMemories, SyncCorrections
-from sentrix.application.media.model_call_ledger import ModelCallLedger
 from sentrix.application.retrieval.index_observation_text import IndexObservationText
 from sentrix.application.retrieval.index_visual import IndexAssetVisual
+from sentrix.bootstrap.memory_wiring import embedding_identity
 from sentrix.domain.media.import_jobs import ImportJob
 from sentrix.domain.media.memory_refs import fingerprint
-from sentrix.domain.media.models import AssetStatus, MediaType, Observation
+from sentrix.domain.media.models import Asset, AssetStatus, MediaType, Observation
 from sentrix.domain.memories.graph import GraphBuildStats
 from sentrix.infrastructure.media.source_address import read_source_address
 from sentrix.infrastructure.media.text_chunks import document_chunks
@@ -183,7 +184,9 @@ def build_media_postprocess(container: Container) -> Callable[[str, int], list[s
             failures.append("participants")
         _stage(scope_id, generation, "memory_graph")
         try:
-            refresh_memory_graph(container, scope_id)
+            graph = refresh_memory_graph(container, scope_id)
+            if graph is None or graph.causal_status == "degraded":
+                failures.append("memory_graph")
         except Exception as error:  # noqa: BLE001
             log.warning("记忆图刷新失败（scope=%s）: %s", scope_id, error)
             failures.append("memory_graph")
@@ -502,7 +505,9 @@ def _build_importer(
         confirmed_people=container.entity_repository.confirmed_people_for_observation,
         confirmed_event_people=container.entity_repository.confirmed_people_for_event,
     )
+    identity = embedding_identity(container)
     return ImportAssets(
+        verify_scope_embedding=lambda scope: container.import_jobs.prepare_scope_embedding(scope, identity),
         assets=container.asset_repository,
         observations=container.observation_repository,
         storage=container.media_storage,

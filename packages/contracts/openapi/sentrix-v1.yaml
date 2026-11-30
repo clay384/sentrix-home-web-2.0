@@ -427,6 +427,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/add:
+    post:
+      tags:
+      - media
+      summary: Add Memory
+      description: Durably accept a versioned source. The same source key can be safely
+        replayed.
+      operationId: add_memory_api_v1_memory_add_post
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_add_memory_api_v1_memory_add_post'
+        required: true
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryAccepted'
+        '409':
+          description: Source identity conflict or incompatible scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryHTTPError'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/assets:
     get:
       tags:
@@ -1957,6 +1990,225 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/search:
+    post:
+      tags:
+      - memory api v1
+      summary: Search
+      operationId: search_api_v1_memory_search_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchBody'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '409':
+          description: Query embedding conflicts with the scope binding.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '503':
+          description: A required retrieval component is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/evidence:
+    post:
+      tags:
+      - memory api v1
+      summary: Get Evidence
+      operationId: get_evidence_api_v1_memory_evidence_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryBody'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '404':
+          description: Unknown or cross-scope evidence reference.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryHTTPError'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/capabilities:
+    get:
+      tags:
+      - memory api v1
+      summary: Capabilities
+      description: Inventory only. Reading these adapter properties never dispatches
+        a model request.
+      operationId: capabilities_api_v1_memory_capabilities_get
+      parameters:
+      - name: scope_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          title: Scope Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryCapabilities'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/operations/{operation_id}:
+    get:
+      tags:
+      - memory api v1
+      summary: Get Operation
+      operationId: get_operation_api_v1_memory_operations__operation_id__get
+      parameters:
+      - name: operation_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Operation Id
+      - name: scope_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          title: Scope Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryOperation'
+        '404':
+          description: Operation not found in scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryHTTPError'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/assets/{asset_id}/sources:
+    get:
+      tags:
+      - memory api v1
+      summary: Get Asset Sources
+      operationId: get_asset_sources_api_v1_memory_assets__asset_id__sources_get
+      parameters:
+      - name: asset_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Asset Id
+      - name: scope_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          title: Scope Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryAssetSources'
+        '404':
+          description: Asset not found in scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryHTTPError'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/assets/{asset_id}/file:
+    get:
+      tags:
+      - memory api v1
+      summary: Get File
+      operationId: get_file_api_v1_memory_assets__asset_id__file_get
+      parameters:
+      - name: asset_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Asset Id
+      - name: scope_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          title: Scope Id
+      responses:
+        '200':
+          description: Original media with its detected content type.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: Asset or original file not found in scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryHTTPError'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/memory-builds/backfill:
     post:
       tags:
@@ -2364,6 +2616,13 @@ paths:
         schema:
           type: string
           title: Asset Id
+      - name: force
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Force
       responses:
         '202':
           description: Successful Response
@@ -4416,6 +4675,24 @@ components:
           type: string
           title: Source Timestamp
           default: ''
+        source_kind:
+          type: string
+          title: Source Kind
+          default: ''
+        root_asset_id:
+          type: string
+          title: Root Asset Id
+          default: ''
+        source_start_sec:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Source Start Sec
+        source_end_sec:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Source End Sec
         offset:
           type: integer
           title: Offset
@@ -4578,6 +4855,36 @@ components:
         1.0 就是这个形状（``app.py:2226`` 的 ``confirmed`` / ``failed`` / ``count``），
 
         理由是批量确认的输入来自用户逐个点选，一件失败就把整批回滚会丢掉其余选择。'
+    Body_add_memory_api_v1_memory_add_post:
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          title: File
+        scope_id:
+          type: string
+          title: Scope Id
+        external_source_id:
+          type: string
+          title: External Source Id
+        source_timestamp:
+          type: string
+          title: Source Timestamp
+          default: ''
+        source_metadata:
+          type: string
+          title: Source Metadata
+          default: '{}'
+        content_sha256:
+          type: string
+          title: Content Sha256
+          default: ''
+      type: object
+      required:
+      - file
+      - scope_id
+      - external_source_id
+      title: Body_add_memory_api_v1_memory_add_post
     Body_import_documents_api_v1_documents_import_post:
       properties:
         file:
@@ -4876,6 +5183,29 @@ components:
         与 1.0 的一处刻意差异：**不再把整条 ``public_progress`` 又塞一遍**。1.0 的 ``complete``
 
         帧把已经逐条发过的进度事件完整重发（``app.py:2989``），是纯粹的带宽浪费。'
+    ConfiguredMemoryEmbedding:
+      properties:
+        model:
+          type: string
+          title: Model
+        dimension:
+          type: integer
+          title: Dimension
+        fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fingerprint
+        scheme:
+          type: string
+          title: Scheme
+      type: object
+      required:
+      - model
+      - dimension
+      - fingerprint
+      - scheme
+      title: ConfiguredMemoryEmbedding
     ConfirmClusterRequest:
       properties:
         name:
@@ -7698,6 +8028,58 @@ components:
       - attempts
       - last_error
       title: MediaDeletionRecordResponse
+    MemoryAccepted:
+      properties:
+        operation_id:
+          type: string
+          title: Operation Id
+        asset_id:
+          type: string
+          title: Asset Id
+          description: Provisional until GetOperation resolves duplicate media.
+        external_source_id:
+          type: string
+          title: External Source Id
+        status:
+          type: string
+          const: accepted
+          title: Status
+      type: object
+      required:
+      - operation_id
+      - asset_id
+      - external_source_id
+      - status
+      title: MemoryAccepted
+    MemoryAssetSources:
+      properties:
+        scope_id:
+          type: string
+          title: Scope Id
+        asset_id:
+          type: string
+          title: Asset Id
+        root_asset_id:
+          type: string
+          title: Root Asset Id
+        source_ids:
+          items:
+            type: string
+          type: array
+          title: Source Ids
+        source_timestamp_sec:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Source Timestamp Sec
+      type: object
+      required:
+      - scope_id
+      - asset_id
+      - root_asset_id
+      - source_ids
+      - source_timestamp_sec
+      title: MemoryAssetSources
     MemoryBuildAssetPayload:
       properties:
         asset_id:
@@ -7910,6 +8292,82 @@ components:
       - stage
       - status
       title: MemoryBuildStageState
+    MemoryCapabilities:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        scope_id:
+          type: string
+          title: Scope Id
+        scope_source_count:
+          type: integer
+          title: Scope Source Count
+          description: External source IDs currently resolving to live scope assets.
+        scope_source_ids_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          title: Scope Source Ids Sha256
+          description: SHA-256 of live external source IDs in UTF-8 byte order, each
+            terminated with LF.
+        embedding:
+          $ref: '#/components/schemas/ConfiguredMemoryEmbedding'
+        scope_binding:
+          $ref: '#/components/schemas/MemoryScopeBinding'
+        reranker:
+          $ref: '#/components/schemas/MemoryReranker'
+        video_asr_configured:
+          type: boolean
+          title: Video Asr Configured
+        storage:
+          $ref: '#/components/schemas/MemoryStorage'
+      type: object
+      required:
+      - api_version
+      - scope_id
+      - scope_source_count
+      - scope_source_ids_sha256
+      - embedding
+      - scope_binding
+      - reranker
+      - video_asr_configured
+      - storage
+      title: MemoryCapabilities
+    MemoryEmbedding:
+      properties:
+        model:
+          type: string
+          title: Model
+        dimension:
+          type: integer
+          title: Dimension
+        fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fingerprint
+      type: object
+      required:
+      - model
+      - dimension
+      - fingerprint
+      title: MemoryEmbedding
+    MemoryEmbeddingProfile:
+      properties:
+        scheme:
+          type: string
+          title: Scheme
+        text:
+          $ref: '#/components/schemas/MemoryEmbedding'
+        visual:
+          $ref: '#/components/schemas/MemoryEmbedding'
+      type: object
+      required:
+      - scheme
+      - text
+      - visual
+      title: MemoryEmbeddingProfile
     MemoryEvidencePayload:
       properties:
         id:
@@ -8187,6 +8645,191 @@ components:
       - node_count
       - edge_count
       title: MemoryGraphBuildResponse
+    MemoryHTTPError:
+      properties:
+        detail:
+          type: string
+          title: Detail
+      type: object
+      required:
+      - detail
+      title: MemoryHTTPError
+    MemoryOperation:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        operation_id:
+          type: string
+          title: Operation Id
+        external_source_id:
+          type: string
+          title: External Source Id
+        asset_id:
+          type: string
+          title: Asset Id
+        scope_id:
+          type: string
+          title: Scope Id
+        status:
+          type: string
+          enum:
+          - accepted
+          - processing
+          - ready
+          - partial
+          - failed
+          title: Status
+        stage:
+          type: string
+          title: Stage
+        capabilities:
+          $ref: '#/components/schemas/MemoryOperationCapabilities'
+        error:
+          type: string
+          title: Error
+      type: object
+      required:
+      - api_version
+      - operation_id
+      - external_source_id
+      - asset_id
+      - scope_id
+      - status
+      - stage
+      - capabilities
+      - error
+      title: MemoryOperation
+    MemoryOperationCapabilities:
+      properties:
+        album_postprocess:
+          type: string
+          enum:
+          - ready
+          - pending
+          - partial
+          title: Album Postprocess
+        source:
+          anyOf:
+          - type: string
+            enum:
+            - available
+            - withdrawn
+          - type: 'null'
+          title: Source
+        video:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Video
+        video_stages:
+          anyOf:
+          - additionalProperties:
+              type: string
+            type: object
+          - type: 'null'
+          title: Video Stages
+        audio_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Audio Status
+          description: Native video audio/transcription status.
+      additionalProperties: true
+      type: object
+      required:
+      - album_postprocess
+      title: MemoryOperationCapabilities
+      description: Additional keys contain the per-stage status of the durable import
+        job.
+    MemoryQueryResult:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        ok:
+          type: boolean
+          title: Ok
+        result:
+          additionalProperties: true
+          type: object
+          title: Result
+          description: Fields returned by the selected search mode or evidence read.
+        trace:
+          additionalProperties: true
+          type: object
+          title: Trace
+          description: Scoped evidence, delivery references and execution provenance.
+        error:
+          type: string
+          title: Error
+          description: Machine-readable failure reason; empty on success.
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+      title: MemoryQueryResult
+    MemoryReranker:
+      properties:
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model
+      type: object
+      required:
+      - model
+      title: MemoryReranker
+    MemoryScopeBinding:
+      properties:
+        status:
+          type: string
+          enum:
+          - empty
+          - legacy_unbound
+          - bound
+          title: Status
+        profile:
+          anyOf:
+          - $ref: '#/components/schemas/MemoryEmbeddingProfile'
+          - type: 'null'
+        matches:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Matches
+      type: object
+      required:
+      - status
+      - profile
+      - matches
+      title: MemoryScopeBinding
+    MemoryStorage:
+      properties:
+        free_bytes:
+          type: integer
+          title: Free Bytes
+        min_free_bytes:
+          type: integer
+          title: Min Free Bytes
+        quota_bytes:
+          type: integer
+          title: Quota Bytes
+        used_bytes:
+          type: integer
+          title: Used Bytes
+      type: object
+      required:
+      - free_bytes
+      - min_free_bytes
+      - quota_bytes
+      - used_bytes
+      title: MemoryStorage
     MergeClustersRequest:
       properties:
         target_cluster_id:
@@ -8644,6 +9287,10 @@ components:
           type: boolean
           title: Graph Enabled
           default: true
+        skip_scope_projections:
+          type: boolean
+          title: Skip Scope Projections
+          default: false
       type: object
       required:
       - scope_id
@@ -8848,6 +9495,22 @@ components:
         字段集沿用 1.0（``runtime.py:1664-1687``），并补上 ``kind`` 与 ``payload``。
 
         ``step_index`` 同时是 SSE 的 ``id:`` 值，于是 ``Last-Event-ID`` 断线续传天然可用。'
+    QueryBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Scope Id
+        arguments:
+          additionalProperties: true
+          type: object
+          title: Arguments
+      type: object
+      required:
+      - scope_id
+      - arguments
+      title: QueryBody
     RebuildRequest:
       properties:
         scope_id:
@@ -9569,6 +10232,25 @@ components:
       - scope_id
       title: RunInsightsRequest
       description: 跑一趟画像流水线。
+    SearchBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Scope Id
+        arguments:
+          additionalProperties: true
+          type: object
+          title: Arguments
+        mode:
+          $ref: '#/components/schemas/SearchMode'
+      type: object
+      required:
+      - scope_id
+      - arguments
+      - mode
+      title: SearchBody
     SearchHit:
       properties:
         asset:
@@ -9613,6 +10295,13 @@ components:
       - raw_scores
       title: SearchHit
       description: 一条命中。``asset`` 是可打开的原图本身——产品硬约束：查询必须返回原图。
+    SearchMode:
+      type: string
+      enum:
+      - semantic
+      - entity
+      - aggregate
+      title: SearchMode
     SearchResponse:
       properties:
         query:

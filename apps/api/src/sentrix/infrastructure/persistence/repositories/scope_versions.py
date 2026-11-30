@@ -12,16 +12,24 @@
 
 from __future__ import annotations
 
-import contextvars
-import hashlib
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol
 
+from sentrix.domain.retrieval.query_embedding import (
+    QueryEmbedder as QueryEmbedder,
+)
+from sentrix.domain.retrieval.query_embedding import (
+    memoized_embed_query as memoized_embed_query,
+)
+from sentrix.domain.retrieval.query_embedding import (
+    query_embedding_signature as query_embedding_signature,
+)
+from sentrix.domain.retrieval.query_embedding import (
+    query_embedding_turn as query_embedding_turn,
+)
 from sentrix.infrastructure.persistence.database import Database
 
 #: 本轮真实存在的索引令牌名。未来模态接入时新增名字，不复用旧名。
@@ -43,57 +51,6 @@ class ScopeVersion:
     content_generation: int
     index_generations: Mapping[str, int] = field(default_factory=dict)
     updated_at: str = ""
-
-
-class QueryEmbedder(Protocol):
-    @property
-    def model_id(self) -> str: ...
-
-    @property
-    def dimension(self) -> int: ...
-
-    def embed_query(self, text: str) -> Sequence[float]: ...
-
-
-#: 本回合内按真实编码签名复用的查询向量。跨回合不保留：模型/索引代际变化后
-#: 旧向量不能当缓存用，而回合边界是唯一能证明「参数和索引仍相同」的时刻。
-_QUERY_EMBEDDINGS: contextvars.ContextVar[dict[str, list[float]] | None] = contextvars.ContextVar(
-    "sentrix_query_embeddings", default=None
-)
-
-
-@contextmanager
-def query_embedding_turn() -> Iterator[None]:
-    """在一次检索回合内启用查询嵌入复用。"""
-    token = _QUERY_EMBEDDINGS.set({})
-    try:
-        yield
-    finally:
-        _QUERY_EMBEDDINGS.reset(token)
-
-
-def query_embedding_signature(embedder: QueryEmbedder, text: str) -> str:
-    """真实编码签名：模型身份 + 维度 + 原文，不含 scope/过滤条件。
-
-    同一 WeMM 实例同时承担文本与视觉查询时，同一个 query 只应打一次模型。
-    """
-    digest = hashlib.sha256(str(text).encode("utf-8")).hexdigest()
-    return f"{embedder.model_id}\x1f{embedder.dimension}\x1f{digest}"
-
-
-def memoized_embed_query(embedder: QueryEmbedder, text: str) -> list[float]:
-    """有活动回合则复用同签名向量；否则保持直通，不建立跨请求全局缓存。"""
-    memo = _QUERY_EMBEDDINGS.get()
-    if memo is None:
-        return list(embedder.embed_query(text))
-    key = query_embedding_signature(embedder, text)
-    existing = memo.get(key)
-    if existing is not None:
-        return list(existing)
-    vector = list(embedder.embed_query(text))
-    if vector:
-        memo[key] = vector
-    return vector
 
 
 def _now() -> str:

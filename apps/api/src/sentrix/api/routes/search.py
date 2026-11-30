@@ -18,8 +18,8 @@ from sentrix.api.schemas.search import (
 )
 from sentrix.application.identity.person_directory import assets_for_names
 from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, EvidenceResult
-from sentrix.bootstrap.assistant_wiring import build_retrieve_evidence
 from sentrix.bootstrap.container import Container
+from sentrix.bootstrap.memory_wiring import build_retrieve_evidence
 from sentrix.domain.assistant.models import AmbiguousPersonName
 from sentrix.domain.identity.models import PersonOccurrenceRecord
 from sentrix.domain.media.capture_time import within_time_bounds

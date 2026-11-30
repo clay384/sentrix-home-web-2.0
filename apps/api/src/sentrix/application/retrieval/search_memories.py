@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from sentrix.application.memories.read_memory_view import EventReadView, ReadMemoryViews
 from sentrix.application.memories.search_events import SearchEventDocuments
@@ -27,11 +27,11 @@ from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest, Ret
 from sentrix.application.retrieval.search_video_memories import (
     SearchVideoMemories,
     VideoCandidate,
-    VideoRecallResult,
 )
 from sentrix.domain.media.capture_time import within_time_bounds
 from sentrix.domain.media.memory_refs import (
     IMAGE_ASSET,
+    TEXT_ASSET,
     VIDEO_ASSET,
     VIDEO_KEYFRAME,
     MemoryObjectRef,
@@ -709,8 +709,8 @@ class SearchMemories:
 
     # ---- 统一 image + video -------------------------------------------------
 
-    def _image_eligible(self, compiled: CompiledQuery) -> frozenset[str] | None:
-        """把混合资格集合收窄到**原始图片**：视频根与派生关键帧不进入 image 通道。"""
+    def _native_asset_eligible(self, compiled: CompiledQuery) -> frozenset[str] | None:
+        """选取当前请求涵盖的原图及文档；视频由自己的原生查询读取。"""
         if compiled.eligible_assets is None:
             return None
         ids = sorted(compiled.eligible_assets)
@@ -720,19 +720,22 @@ class SearchMemories:
             eligible.update(
                 asset_id
                 for asset_id, asset in assets.items()
-                if asset.media_type is MediaType.IMAGE
+                if asset.media_type in {MediaType.IMAGE, MediaType.TEXT} & set(compiled.media)
                 and not asset.parent_asset_id
                 and not asset.derived_kind
             )
         return frozenset(eligible)
 
-    def _image_subresult(
+    def _nonvideo_subresult(
         self, compiled: CompiledQuery, *, scope_id: str, mode: str, event: bool = False
     ) -> list[SearchHit]:
-        """以 image-only 副本复用现有图片基线，只取全部候选（不分页）。"""
+        """资产复用原图和文档检索；事件仅来自图片事件文档。"""
+        media = (MediaType.IMAGE,) if event else tuple(
+            item for item in compiled.media if item in {MediaType.IMAGE, MediaType.TEXT}
+        )
         request = replace(
             compiled.request,
-            modalities=("image",),
+            modalities=tuple(item.value for item in media),
             continuation="",
             limit=MAX_LIMIT,
             filters=replace(compiled.request.filters, media_types=()),
@@ -740,8 +743,8 @@ class SearchMemories:
         image_compiled = replace(
             compiled,
             request=request,
-            media=(MediaType.IMAGE,),
-            eligible_assets=self._image_eligible(compiled),
+            media=media,
+            eligible_assets=self._native_asset_eligible(compiled),
             exact_field_types=request.exact_field_types() if mode == "exact" else (),
         )
         if event:
@@ -846,10 +849,10 @@ class SearchMemories:
         request = compiled.request
         media = set(compiled.media)
         channel_hits: dict[str, list[CandidateHit]] = {}
-        image_hits: dict[str, SearchHit] = {}
+        native_hits: dict[str, SearchHit] = {}
         video_hits: dict[str, VideoCandidate] = {}
         reports: list[ChannelReport] = []
-        if MediaType.IMAGE in media:
+        if media.intersection({MediaType.IMAGE, MediaType.TEXT}):
             result = self._retrieval.execute(
                 EvidenceRequest(
                     text=request.query.strip(),
@@ -859,7 +862,7 @@ class SearchMemories:
                     media_types=(),
                     time_bounds=None,
                     place="",
-                    eligible_asset_ids=self._image_eligible(compiled),
+                    eligible_asset_ids=self._native_asset_eligible(compiled),
                     conditions=(),
                 )
             )
@@ -877,9 +880,9 @@ class SearchMemories:
                 view = self._views.asset(candidate.asset_id, scope_id=scope_id)
                 if view is None or not self._asset_passes(compiled, view):
                     continue
-                if view.ref.resolved_source_kind != IMAGE_ASSET:
+                if view.ref.resolved_source_kind not in {IMAGE_ASSET, TEXT_ASSET}:
                     continue
-                image_hits[candidate.asset_id] = SearchHit(
+                native_hits[candidate.asset_id] = SearchHit(
                     ref=view.ref,
                     score=float(candidate.score),
                     channels=dict(candidate.channels),
@@ -937,8 +940,8 @@ class SearchMemories:
                         ranking_details=self._rank_details(candidate.channels),
                     )
                 )
-            elif candidate.asset_id in image_hits:
-                base = image_hits[candidate.asset_id]
+            elif candidate.asset_id in native_hits:
+                base = native_hits[candidate.asset_id]
                 ordered.append(
                     replace(
                         base,
@@ -1088,9 +1091,9 @@ class SearchMemories:
         media = set(compiled.media)
         hits: list[SearchHit] = []
         reports: list[ChannelReport] = []
-        if MediaType.IMAGE in media:
+        if MediaType.IMAGE in media or (not event and MediaType.TEXT in media):
             hits.extend(
-                self._image_subresult(compiled, scope_id=scope_id, mode=mode, event=event)
+                self._nonvideo_subresult(compiled, scope_id=scope_id, mode=mode, event=event)
             )
         if MediaType.VIDEO in media and self._video is not None:
             if event and mode == "exact":
@@ -1289,6 +1292,21 @@ class SearchMemories:
     @staticmethod
     def _asset_content(view) -> dict[str, object]:
         selected = view.selected
+        if view.media_type == "text":
+            text = selected.source_text if selected else ""
+            return {
+                "file_name": view.file_name,
+                "media_type": "text",
+                "document_type": view.source_metadata.document_type or "document",
+                "external_source_id": view.external_source_id,
+                "title": view.source_metadata.title,
+                "summary": view.source_metadata.summary,
+                "captured_at": _iso(view.captured_at),
+                "text": text[:300],
+                "total_chars": len(text),
+                "preview": True,
+                "stale_reason": view.stale_reason,
+            }
         return {
             "file_name": view.file_name,
             "media_type": view.media_type,

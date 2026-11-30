@@ -38,6 +38,7 @@ from sentrix.api.schemas.media import (
     MediaDeletionRecordResponse,
     SourceEvidencePayload,
 )
+from sentrix.api.schemas.memory_api import MemoryAccepted, MemoryHTTPError
 from sentrix.application.media.build_video_memory import PROCESSING_VERSION
 from sentrix.application.media.delete_asset import DeleteAsset
 from sentrix.application.media.documents import parse_document_package
@@ -50,9 +51,11 @@ from sentrix.bootstrap.import_wiring import (
     build_video_scenes,
     refresh_memory_graph,
 )
+from sentrix.bootstrap.memory_wiring import build_memory_writer
 from sentrix.domain.media.import_jobs import (
     IdempotencyConflict,
     ImportJob,
+    ScopeEmbeddingConflict,
     UploadBusy,
     UploadQuotaExceeded,
 )
@@ -343,8 +346,89 @@ async def upload_media(
     container: Container = Depends(get_container),
 ) -> UploadAcceptedResponse:
     """流式接收一个文件。只有原件落盘且作业入库后才返回 202。"""
+    return await _receive_upload(
+        file,
+        scope_id,
+        container,
+        idempotency_key=request.headers.get("idempotency-key", "").strip(),
+        content_length=request.headers.get("content-length", "0"),
+    )
+
+
+@router.post(
+    "/memory/add",
+    status_code=202,
+    response_model=MemoryAccepted,
+    responses={
+        409: {"model": MemoryHTTPError, "description": "Source identity conflict or incompatible scope."}
+    },
+)
+async def add_memory(
+    request: Request,
+    file: UploadFile = File(...),
+    scope_id: str = Form(...),
+    external_source_id: str = Form(...),
+    source_timestamp: str = Form(""),
+    source_metadata: str = Form("{}"),
+    content_sha256: str = Form(""),
+    container: Container = Depends(get_container),
+) -> dict[str, str]:
+    """Durably accept a versioned source. The same source key can be safely replayed."""
+    if (
+        not _SCOPE_PATTERN.fullmatch(scope_id)
+        or not external_source_id.strip()
+        or len(external_source_id) > 200
+        or any(c in external_source_id for c in "\0\r\n")
+    ):
+        raise HTTPException(422, "invalid scope or external source ID")
+    try:
+        raw = json.loads(source_metadata)
+        if not isinstance(raw, dict):
+            raise ValueError("source_metadata must be an object")
+        if raw.get("source_type") == "email":
+            raw.setdefault("document_type", "email")
+        metadata = SourceMetadata.from_dict(raw)
+        if source_timestamp:
+            datetime.fromisoformat(source_timestamp)
+            if len(source_timestamp) <= 10:
+                raise ValueError("source_timestamp requires an ISO datetime")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if content_sha256 and not re.fullmatch(r"[0-9A-Fa-f]{64}", content_sha256):
+        raise HTTPException(422, "invalid content SHA-256")
+    identity = hashlib.sha256((scope_id + "\0" + external_source_id).encode()).hexdigest()
+    receipt = await _receive_upload(
+        file,
+        scope_id,
+        container,
+        idempotency_key="memory-v1-" + identity,
+        content_length=request.headers.get("content-length", "0"),
+        external_source_id=external_source_id,
+        expected_sha256=content_sha256.lower(),
+        source_timestamp=source_timestamp,
+        source_metadata=metadata,
+    )
+    return {
+        "operation_id": receipt.job_id,
+        "asset_id": receipt.asset_id,
+        "status": receipt.status,
+        "external_source_id": external_source_id,
+    }
+
+
+async def _receive_upload(
+    file: UploadFile,
+    scope_id: str,
+    container: Container,
+    *,
+    idempotency_key: str,
+    content_length: str,
+    external_source_id: str = "",
+    expected_sha256: str = "",
+    source_timestamp: str = "",
+    source_metadata: SourceMetadata | None = None,
+) -> UploadAcceptedResponse:
     settings = container.settings
-    idempotency_key = request.headers.get("idempotency-key", "").strip()
     if not idempotency_key or len(idempotency_key) > 200:
         raise HTTPException(status_code=400, detail="Idempotency-Key 缺失或过长")
     # 上传必须落到一个具体相册；“全部相册”是读侧筛选，不适用于写入。
@@ -354,7 +438,7 @@ async def upload_media(
     file_name = file.filename or "unnamed"
     declared = MediaType.from_upload(file.content_type, file_name)
     try:
-        declared_size = int(request.headers.get("content-length", "0"))
+        declared_size = int(content_length)
     except ValueError:
         declared_size = 0
     if declared_size > settings.upload_video_max_bytes:
@@ -393,7 +477,7 @@ async def upload_media(
                     break
                 if media is None:
                     media = _sniff_media_type(chunk) or declared
-                if media is MediaType.TEXT:
+                if media is MediaType.TEXT and not external_source_id:
                     raise HTTPException(status_code=415, detail="仅支持照片、视频和音频")
                 size += len(chunk)
                 if size > _upload_limit(media, container):
@@ -406,6 +490,8 @@ async def upload_media(
             raise HTTPException(status_code=400, detail="空文件")
         if media is None:
             media = declared
+        if expected_sha256 and digest.hexdigest() != expected_sha256:
+            raise HTTPException(422, "source content SHA-256 mismatch")
 
         asset_id = f"asset_{uuid.uuid4().hex[:12]}"
         final_path = await run_in_threadpool(
@@ -431,14 +517,16 @@ async def upload_media(
             accepted_at=now,
             updated_at=now,
             original_path=str(final_path),
+            external_source_id=external_source_id,
+            source_timestamp=source_timestamp,
+            source_metadata=source_metadata or SourceMetadata(),
         )
         try:
             stored, created = await run_in_threadpool(
-                container.import_jobs.accept,
-                job,
-                reservation_id=reservation,
-                quota_bytes=settings.upload_quota_bytes,
+                build_memory_writer(container).add, job, reservation_id=reservation,
             )
+        except ScopeEmbeddingConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except IdempotencyConflict as error:
             raise HTTPException(status_code=409, detail="同一幂等键已用于不同内容") from error
         except UploadQuotaExceeded as error:

@@ -36,6 +36,8 @@ wemm_embedder_sidecar.py``，用那个仓库的隔离 venv 跑（``.venv-wemm``�
 
 from __future__ import annotations
 
+import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -93,10 +95,14 @@ class WeMMSidecarEmbedder:
         *,
         model_id: str = DEFAULT_MODEL_ID,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        dimension: int = DIMENSION,
+        fingerprint: str = "",
         client: httpx.Client | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._model_id = model_id
+        self._dimension = dimension
+        self._fingerprint = fingerprint
         self._timeout_s = timeout_s
         self._client = client or httpx.Client(timeout=timeout_s)
         # 熔断器与健康缓存都是进程内可变状态，而 uvicorn 的同步端点在线程池里跑。
@@ -107,13 +113,44 @@ class WeMMSidecarEmbedder:
         self._health_value = False
         self._error = ""
 
+    @classmethod
+    def wemm9b(cls, base_url: str, *, timeout_s: float, client: httpx.Client | None = None):
+        """Pin the serving space before either writing or querying any vectors."""
+        client = client or httpx.Client(timeout=timeout_s)
+        response = client.get(f"{base_url.rstrip('/')}/health")
+        response.raise_for_status()
+        info = response.json()
+        fingerprint = info.get("model_fingerprint", "")
+        if (
+            info.get("model_id") != scheme.WEMM9B_MODEL
+            or info.get("dimension") != scheme.WEMM9B_DIMENSION
+            or not isinstance(fingerprint, str)
+            or not re.fullmatch("[0-9a-f]{64}", fingerprint)
+        ):
+            raise ValueError("WeMM-9B health requires its model ID, 4096 dimensions and fingerprint")
+        return cls(
+            base_url,
+            model_id=scheme.WEMM9B_MODEL,
+            dimension=scheme.WEMM9B_DIMENSION,
+            fingerprint=fingerprint,
+            timeout_s=timeout_s,
+            client=client,
+        )
+
+    def _matches_space(self, body: dict) -> bool:
+        return (
+            body.get("model_id") == self._model_id
+            and body.get("dimension") == self.dimension
+            and body.get("model_fingerprint") == self._fingerprint
+        )
+
     @property
     def model_id(self) -> str:
-        return self._model_id
+        return f"{self._model_id}@{self._fingerprint}" if self._fingerprint else self._model_id
 
     @property
     def dimension(self) -> int:
-        return DIMENSION
+        return self._dimension
 
     @property
     def load_error(self) -> str:
@@ -131,7 +168,9 @@ class WeMMSidecarEmbedder:
                 return self._health_value
         try:
             response = self._client.get(f"{self._base_url}/health")
-            healthy = response.status_code == 200
+            healthy = response.status_code == 200 and (
+                not self._fingerprint or self._matches_space(response.json())
+            )
             error = "" if healthy else (self._error or f"health returned HTTP {response.status_code}")
         except Exception as exc:  # noqa: BLE001 - 探活失败就是不可用，不该让调用方处理异常
             healthy = False
@@ -211,22 +250,31 @@ class WeMMSidecarEmbedder:
             return []
         with self._lock:
             if self._tripped_at and time.monotonic() - self._tripped_at < CIRCUIT_OPEN_S:
+                if self._fingerprint:
+                    raise RuntimeError(self._error or "WeMM-9B circuit open")
                 return []
         try:
             response = self._client.post(f"{self._base_url}{endpoint}", json=payload)
             response.raise_for_status()
-            values = [float(item) for item in (response.json().get("vector") or [])]
+            body = response.json()
+            if self._fingerprint and not self._matches_space(body):
+                raise ValueError("embedding model fingerprint changed")
+            values = [float(item) for item in (body.get("vector") or [])]
+            if self._fingerprint and not math.isclose(
+                math.sqrt(sum(v * v for v in values)), 1.0, abs_tol=0.002
+            ):
+                raise ValueError("expected finite normalized WeMM-9B vector")
         except Exception as error:  # noqa: BLE001 - 见模块注释：降级，不抛
             self._record_failure(f"{type(error).__name__}: {error}", what)
             return []
         if not values:
             self._record_failure("侧车返回了空向量", what)
             return []
-        if len(values) != DIMENSION:
+        if len(values) != self.dimension:
             # **维度不对是配置错，不是抖动。** 放过去的话，向量会带着正确的
             # model_name 落库，而检索侧算不出相似度——1.0 ``bge_text.py`` 所在
             # 那一族的模块注释把这种情形列为最难查的一类。
-            self._record_failure(f"侧车返回 {len(values)} 维，方案声明 {DIMENSION} 维", what)
+            self._record_failure(f"侧车返回 {len(values)} 维，方案声明 {self.dimension} 维", what)
             return []
         self._record_success()
         return values
@@ -240,6 +288,8 @@ class WeMMSidecarEmbedder:
             if self._failures >= FAILURE_THRESHOLD:
                 self._tripped_at = time.monotonic()
                 self._failures = 0
+        if self._fingerprint:
+            raise RuntimeError(f"WeMM-9B {what}: {reason}")
 
     def _record_success(self) -> None:
         with self._lock:

@@ -21,13 +21,12 @@ from PIL import Image
 
 from sentrix.domain.assistant.models import (
     ChatMessage,
-    ChatRole,
     ModelReply,
     ToolCall,
     TurnRecord,
     TurnStatus,
 )
-from sentrix.domain.assistant.tools import SOURCE_TEXT_PAGE_CHARS, TOOL_SPECS, ToolSpec
+from sentrix.domain.assistant.tools import TOOL_SPECS, ToolSpec
 from sentrix.domain.retrieval import scheme
 
 #: 规划那次调用的 system 提示词开头。**分流按它，不按 ``tools`` 空不空**——JIT 剪枝
@@ -631,3 +630,152 @@ def test_the_debug_trace_is_empty_without_include_debug(client: TestClient):
     trace = body["result"]["trace"]
     assert trace["include_debug"] is False
     assert trace["debug_calls"] == []
+
+
+@pytest.mark.parametrize("deliver_email", [False, True])
+def test_mixed_turn_reads_email_and_delivers_only_the_requested_media(client: TestClient, deliver_email, tmp_path):
+    scope = "mixed-sources"
+    original = "Subject: Reservation\n\nYour reservation reference is ZEPHYR."
+    source = {"id": "email202407260006", "timestamp": "2024-07-26 18:29:00",
+              "short_summary": "Reservation", "detail": original}
+    imported = client.post(
+        "/api/v1/documents/import",
+        files={"file": ("emails.json", json.dumps([source]).encode(), "application/json")},
+        data={"scope_id": scope},
+    )
+    assert imported.json()["failed"] == 0, imported.text
+    photos = tmp_path / "submitted"
+    photos.mkdir()
+    (photos / "trip.jpg").write_bytes(jpeg("red"))
+    registered = client.post("/api/v1/imports/assets", json={"scope_id": scope, "directory": str(photos)})
+    assert registered.status_code == 201, registered.text
+    [photo_id] = registered.json()["asset_ids"]
+    built = client.post("/api/v1/pipeline/process", json={
+        "scope_id": scope, "asset_ids": [photo_id], "graph_enabled": False, "skip_scope_projections": True,
+    })
+    assert built.status_code == 200, built.text
+    imported_video = client.post(
+        "/api/v1/media/import", files={"file": ("trip.mov", b"synthetic-video", "video/quicktime")},
+        data={"scope_id": scope},
+    )
+    assert imported_video.status_code in (200, 201, 202), imported_video.text
+    video_id = imported_video.json()["asset_id"]
+    job_id = imported_video.json()["job_id"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        job = client.get(f"/api/v1/video-jobs/{job_id}").json()
+        if job["status"] in {"COMPLETED", "FAILED", "DEGRADED"}:
+            break
+        time.sleep(0.01)
+    assert job["status"] == "COMPLETED", job
+    email_id = imported.json()["items"][0]["asset_id"]
+    selections = ["photo_1", video_id] + (["text_1"] if deliver_email else [])
+    start = original.index("ZEPHYR")
+    model = ScriptedChatModel([
+        tool_call("search_memories", "text-search", modalities=["text"], query="ZEPHYR",
+                  match="exact", filters={"fields": ["source_text"]}),
+        tool_call("read_memory", "text-read", handle="text_1"),
+        tool_call("search_memories", "photo-search", modalities=["image"], granularity="asset",
+                  query=""),
+        tool_call("search_memories", "video-search", modalities=["video"], granularity="event", query=""),
+        tool_call("read_memory", "video-read", handle="event_1"),
+        tool_call("final_answer", "final", answer="预订号是 ZEPHYR，随附照片和原视频。",
+                  source_citations=[{"handle": "text_1", "offset": start, "end_offset": start + 6}, {"handle": "event_1"}],
+                  selected_object_handles=selections),
+    ])
+    client.app.state.container = dataclasses.replace(client.app.state.container, chat_model=model)
+    conversation = make_conversation(client, scope)
+    question = "邮件里的预订号是什么？请引用视频中的片段，并附上原视频和照片。"
+    run = client.post(
+        f"/api/v1/assistant/conversations/{conversation['id']}/turns",
+        json={"message": question + ("同时附上原邮件。" if deliver_email else ""), "reasoning": True},
+    )
+    assert run.status_code == 202, run.text
+    terminal = poll_until_terminal(client, run.json()["turn_id"])
+    result = terminal["result"]
+    assert terminal["status"] == "complete", {
+        "reason": terminal.get("termination_reason"), "references": result["trace"]["answer_references"],
+        "guard": result["trace"].get("guard"), "budget": result["trace"].get("budget"),
+    }
+    citations = result["trace"]["answer_references"]
+    assert [(item["source_id"], item["excerpt"], item["offset"]) for item in citations if item["source_kind"] == "text_asset"] == [
+        (source["id"], "ZEPHYR", start)
+    ]
+    group = next(item for item in citations if item["source_kind"] == "video_group")
+    assert group["root_asset_id"] == video_id
+    assert 0 <= group["source_start_sec"] <= group["source_end_sec"] <= 12.5
+    assert [item["asset_id"] for item in result["attachments"]] == [photo_id, video_id] + ([email_id] if deliver_email else [])
+
+
+@pytest.mark.parametrize("engine", ["native", "replacement"])
+def test_same_agent_turn_uses_scoped_memory_and_delivery_ports(client, monkeypatch, engine):
+    """Same HTTP turn and scripted Agent for both providers; the replacement owns no Sentrix storage."""
+    from sentrix.application.memory_api import AssetAccessAPI, MemoryQueryAPI, SearchMode
+    from sentrix.application.memory_result import ToolOutcome
+    from sentrix.bootstrap import assistant_wiring
+    from sentrix.domain.assistant.models import Attachment
+
+    scope = "engine-contract"
+    model = ScriptedChatModel(
+        [
+            tool_call("search_memories", "q", query="红色", granularity="asset", modalities=["image"]),
+            tool_call(
+                "final_answer", "finish", answer="找到一张红色照片。", selected_object_handles=["photo_1"]
+            ),
+        ]
+    )
+    client.app.state.container = dataclasses.replace(client.app.state.container, chat_model=model)
+    if engine == "native":
+        client.app.state.container.settings.upload_min_free_bytes = 1024**2
+        response = client.post(
+            "/api/v1/memory/add",
+            files={"file": ("red.jpg", _RED_JPEG, "image/jpeg")},
+            data={"scope_id": scope, "external_source_id": "photos/red"},
+        )
+        assert response.status_code == 202, response.text
+        assert client.app.state.import_executor._run_once()
+        asset_id = response.json()["asset_id"]
+        memory, assets = assistant_wiring.build_memory_engine(client.app.state.container)
+        queries = Mock(spec_set=MemoryQueryAPI, wraps=memory)
+        access = Mock(spec_set=AssetAccessAPI, wraps=assets)
+    else:
+        asset_id = "replacement-photo"
+        queries = Mock(spec_set=MemoryQueryAPI)
+        queries.has_source_text.return_value = False
+        obj = {
+            "handle": "photo_1",
+            "object_id": asset_id,
+            "source_kind": "image_asset",
+            "content": {"file_name": "red.jpg"},
+        }
+        queries.search.return_value = ToolOutcome(
+            observation={"result_set_id": "rs_remote", "asset_ids": [asset_id], "total": 1},
+            model_visible={"result_set_id": "rs_remote", "objects": [obj]},
+        )
+        access = Mock(spec_set=AssetAccessAPI)
+        access.deliver.return_value = ToolOutcome(
+            observation={"result_set_id": "rs_remote", "delivered": 1, "rejected": []},
+            model_visible={"delivered": 1, "rejected": []},
+            attachments=(Attachment(handle="photo_1", asset_id=asset_id, file_name="red.jpg"),),
+        )
+        access.cite_sources.return_value = access.cite_objects.return_value = ()
+        assert client.app.state.container.asset_repository.get(asset_id) is None
+
+    monkeypatch.setattr(assistant_wiring, "build_memory_engine", lambda _container: (queries, access))
+    conversation = make_conversation(client, scope_id=scope)
+    accepted = client.post(
+        f"/api/v1/assistant/conversations/{conversation['id']}/turns",
+        json={"message": "给我看红色照片", "reasoning": True},
+    )
+    assert accepted.status_code == 202, accepted.text
+    terminal = poll_until_terminal(client, accepted.json()["turn_id"])
+    assert terminal["status"] == "complete", terminal
+    assert [item["asset_id"] for item in terminal["result"]["attachments"]] == [asset_id]
+    assert any(
+        call.args[0] == SearchMode.SEMANTIC
+        and call.kwargs["scope_id"] == scope
+        and call.args[1].get("query") == "红色"
+        for call in queries.search.call_args_list
+    )
+    access.deliver.assert_called_once()
+    assert access.deliver.call_args.kwargs["scope_id"] == scope

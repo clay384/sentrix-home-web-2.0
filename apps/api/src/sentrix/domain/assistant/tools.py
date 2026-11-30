@@ -80,7 +80,7 @@ SEARCH_MEMORIES = ToolSpec(
         "event_members 允许同事件不同成员分别满足；same_segment 本轮不支持。"
         "返回对象自带命中依据、版本、来源与跨层引用；**图片对象是有界预览**（见返回 note），"
         "视频原生对象（组/场景/原视频/关键帧）的正文完整返回，超出端点硬预算时显式提示按"
-        "read_memory 的 fields/relation 读取，不静默截断。完整 OCR/正文/成员/转写用 read_memory。"
+        "read_memory 的 fields/relation 读取，不静默截断。完整 OCR/正文/成员/转写用 read_memory；检索邮件和文档用 asset + text，精确匹配正文可选 source_text。"
         "objects[*].ref_token 是不可歧义引用（result_set_id:handle）；裸 handle 只在本回合唯一时可用。"
         "事件成员保留可直接 read/inspect/交付的 ref。视频组/场景引用不需要图片 document_id；"
         "关键帧自带源视频与真实秒数。候选池耗尽的 has_more=false 不证明全库没有其他内容；"
@@ -89,6 +89,10 @@ SEARCH_MEMORIES = ToolSpec(
     parameters=_object_schema(
         {
             "query": {"type": "string", "description": "内容词或描述；纯筛选时可为空。"},
+            "queries": {
+                "type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 2,
+                "description": "来源级语义资产检索的补充问法，最多两种。主问题保留在 query。",
+            },
             "granularity": {
                 "type": "string",
                 "enum": ["event", "asset"],
@@ -96,8 +100,8 @@ SEARCH_MEMORIES = ToolSpec(
             },
             "modalities": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["image", "video"]},
-                "description": "限定媒体模态：image（原图/图片事件）或 video（原视频/组/场景/关键帧）。省略按已接入模态执行。",
+                "items": {"type": "string", "enum": ["image", "video", "text"]},
+                "description": "限定媒体模态：text（邮件和文档原文，使用 asset）、image 或 video。省略按已接入模态执行。",
             },
             "content_sources": {
                 "type": "array",
@@ -139,7 +143,7 @@ SEARCH_MEMORIES = ToolSpec(
                     "media_types": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "媒体类型：image 或 video。原视频是 video；关键帧物理上是 image，但来源属于 video。",
+                        "description": "媒体类型：image、video 或 text。原视频是 video；关键帧物理上是 image，但来源属于 video。",
                     },
                     "fields": {
                         "type": "array",
@@ -185,16 +189,16 @@ SEARCH_MEMORIES = ToolSpec(
     required=(),
     free_description=(
         "检索图片事件/视频片段或图片资产/视频关键帧，支持内容、时间、地点、人物与精确字面筛选；"
-        "返回完整对象字段与来源。"
+        "返回完整对象字段与来源；邮件和文档使用 text 模态与 asset 粒度。"
     ),
 )
 
 READ_MEMORY = ToolSpec(
     name="read_memory",
-    brief="按引用读取图片与视频的事件/资产：图片事件/视频片段、图片原始资产/视频关键帧及原视频。",
+    brief="按引用读取文本原文或图片与视频的事件/资产：图片事件/视频片段、图片原始资产/视频关键帧及原视频。",
     description=(
         "按检索返回的 handle 或对象 ID 读取完整内容；同一套 read 同时支持图片与视频、事件与资产。"
-        "图片事件返回 active 文档正文、成员与人物投影；原图返回有效观察的描述/OCR/标签/实体、"
+        "邮件和文档返回原文分页、字符位置及 external_source_id；续读时传 continuation.token。图片事件返回 active 文档正文、成员与人物投影；原图返回有效观察的描述/OCR/标签/实体、"
         "人物出现、时地与关联事件引用。"
         "视频片段（组/场景）返回与图片事件同构的 title/short_summary/summary/time/place/"
         "members/participants/coverage/content_items；summary/short 取组 caption/short_caption，"
@@ -248,7 +252,7 @@ READ_MEMORY = ToolSpec(
     ),
     required=(),
     free_description=(
-        "按引用读取图片事件/视频片段或图片资产/视频关键帧/原视频的完整字段与关联对象。"
+        "按引用读取邮件/文档的原文分页、图片事件/视频片段或图片/关键帧/原视频的字段与关联对象。"
     ),
 )
 
@@ -311,7 +315,7 @@ QUERY_MEMORY_FACTS = ToolSpec(
             "filters": _object_schema(
                 {
                     "time": {"type": "string", "description": "时间说法，由后端换算。"},
-                    "media": {"type": "string", "enum": ["image", "video"], "description": "媒体类型。"},
+                    "media": {"type": "string", "enum": ["image", "video", "text"], "description": "媒体类型。"},
                     "place": {"type": "string", "description": "结构化地名，不是活动/主题。"},
                     "person": {"type": "string", "description": "用户明确提到的已确认人名。"},
                 },
@@ -379,7 +383,7 @@ FINAL_ANSWER = ToolSpec(
         "关键帧或原视频；list 类题目按 root 映射最终交付附件。可交付图片事件、原图、原视频、"
         "视频片段（组/场景）或已有关键帧；视频事件不以缺 document_id 被拒绝。原视频按 root 去重，"
         "引用仍保留具体命中的组/片段。交付事件不自动等于交付它的全部成员图片；题目要求图片或原片时显式交付资产。"
-        "search/read_memory 已返回的内容可以直接引用，不需要额外工具轮。草稿不会先展示后撤回；"
+        "图片与视频可直接引用返回对象；邮件/文档引用需要先 read_memory 读到对应字符范围。草稿不会先展示后撤回；"
         "最终稿才提交正文与交付。"
     ),
     parameters=_object_schema(
@@ -394,6 +398,8 @@ FINAL_ANSWER = ToolSpec(
                         "result_set_id": {"type": "string"},
                         "handle": {"type": "string"},
                         "ref_token": {"type": "string"},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "end_offset": {"type": "integer", "minimum": 1},
                         "object_id": {"type": "string"},
                     },
                     [],
@@ -422,7 +428,7 @@ FINAL_ANSWER = ToolSpec(
     satisfies=(EvidenceType.DELIVERED_PHOTO,),
     required=("answer",),
     free_description=(
-        "给出最终回答并结束本轮；要交付的事件/视频片段或图片/关键帧在同一次调用里填 selected_object_handles。"
+        "给出最终回答并结束本轮；要交付的原始文档、事件/视频片段或图片/关键帧在同一次调用里填 selected_object_handles。"
     ),
 )
 

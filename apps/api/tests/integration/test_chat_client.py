@@ -26,6 +26,7 @@ from sentrix.domain.assistant.ports import (
 from sentrix.domain.assistant.tools import TOOL_SPECS, openai_tools
 from sentrix.infrastructure.assistant.chat_client import (
     CONTEXT_SAFETY_TOKENS,
+    DEFAULT_CONTEXT_TOKENS,
     MAX_ANSWER_TOKENS,
     PROMPT_COMPACTION_RATIO,
     TOKENS_PER_CHAR,
@@ -35,9 +36,7 @@ from sentrix.infrastructure.assistant.chat_client import (
 )
 from sentrix.infrastructure.assistant.model_endpoint import ServedModel
 
-#: 这些用例自己指定窗口，**与生产的 6144 无关**——被测的是「预算从窗口算出来」这条
-#: 关系。要大到「1000 字的提示词 + 全量工具 schema + ``MIN_USABLE_OUTPUT_TOKENS``」
-#: 塞得下（schema 那一份按 0.48 算约 2644 token），否则所有用例都会走拒绝那条路。
+#: 固定小窗口用于验证软、硬拒发边界。携带六工具时按实际 schema 大小构造预算。
 CONTEXT_TOKENS = 6000
 
 
@@ -184,10 +183,10 @@ def test_tool_internal_vlm_format_retry_uses_the_same_budget(server):
         reset_request_budget(token)
 
 
-def context_model(server: str) -> OpenAIChatModel:
+def context_model(server: str, window: int = CONTEXT_TOKENS) -> OpenAIChatModel:
     """带显式窗口的客户端。窗口是**部署事实**，生产由 ``Settings.vlm_context_tokens``
     给；测试里指定一个小值，构造超预算的提示词不必真写 6000 个 token。"""
-    return OpenAIChatModel(server, ServedModel(server), context_tokens=CONTEXT_TOKENS)
+    return OpenAIChatModel(server, ServedModel(server), context_tokens=window)
 
 
 def reply(content: str = "好的。", tool_calls: list[dict] | None = None) -> dict:
@@ -337,7 +336,10 @@ def test_the_tools_field_carries_standard_json_schema(server: str):
     ]
     assert wire_tools[0]["parameters"]["type"] == "object"
     reader = next(tool for tool in wire_tools if tool["name"] == "read_memory")
-    assert reader["parameters"]["required"] == ["object_kind"]
+    # Text references can be paged using their handle alone; explicit media kind remains supported.
+    assert reader["parameters"]["required"] == []
+    for name in ("handle", "ref_token", "object_id", "continuation"):
+        assert reader["parameters"]["properties"][name]["type"] == "string"
     assert reader["parameters"]["properties"]["object_kind"]["enum"] == ["asset", "event"]
 
 
@@ -637,12 +639,11 @@ def test_the_output_budget_is_derived_from_the_real_window(server: str):
     _Handler.response = reply()
     messages_ = [ChatMessage(ChatRole.SYSTEM, "系统"), ChatMessage(ChatRole.USER, "问" * 1000)]
 
-    context_model(server).complete(messages_, TOOL_SPECS)
-
     prompt_tokens = OpenAIChatModel.estimate_prompt_tokens(messages_, TOOL_SPECS)
-    sent = _Handler.received[0]["body"]["max_tokens"]
-    assert sent == min(MAX_ANSWER_TOKENS, CONTEXT_TOKENS - prompt_tokens - CONTEXT_SAFETY_TOKENS)
-    assert sent != min(MAX_ANSWER_TOKENS, 4400 - prompt_tokens)
+    for available in (MAX_ANSWER_TOKENS * 3 // 4, MAX_ANSWER_TOKENS * 7 // 8):
+        window = prompt_tokens + CONTEXT_SAFETY_TOKENS + available
+        context_model(server, window).complete(messages_, TOOL_SPECS)
+        assert _Handler.received[-1]["body"]["max_tokens"] == available
 
 
 def test_the_estimate_counts_the_tool_schemas(server: str):
@@ -689,9 +690,14 @@ def test_the_estimate_is_conservative_against_the_measured_ratio(server: str):
 def test_a_short_prompt_gets_the_full_answer_budget(server: str):
     _Handler.response = reply()
 
+    prompt = OpenAIChatModel.estimate_prompt_tokens(messages(), TOOL_SPECS)
     chat_model(server).complete(messages(), TOOL_SPECS)
-
-    assert _Handler.received[0]["body"]["max_tokens"] == MAX_ANSWER_TOKENS
+    assert _Handler.received[-1]["body"]["max_tokens"] == min(
+        MAX_ANSWER_TOKENS, DEFAULT_CONTEXT_TOKENS - prompt - CONTEXT_SAFETY_TOKENS
+    )
+    full_window = prompt + CONTEXT_SAFETY_TOKENS + MAX_ANSWER_TOKENS
+    context_model(server, full_window).complete(messages(), TOOL_SPECS)
+    assert _Handler.received[-1]["body"]["max_tokens"] == MAX_ANSWER_TOKENS
 
 
 # ---- 生成被截断：它长得像 500，但不是服务故障 -------------------------------

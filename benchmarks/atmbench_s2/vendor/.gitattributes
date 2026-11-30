@@ -1,0 +1,2 @@
+# Frozen evaluator files are verified byte-for-byte against source-lock.json.
+upstream/** -text -whitespace

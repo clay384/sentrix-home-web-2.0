@@ -16,6 +16,7 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from threading import Lock
 
+turn_identity: ContextVar[str] = ContextVar("sentrix_turn_identity", default="")
 _request_slot: ContextVar[int | None] = ContextVar("sentrix_request_slot", default=None)
 _output_budget_override: ContextVar[int | None] = ContextVar("sentrix_output_budget_override", default=None)
 

@@ -44,7 +44,7 @@ from sentrix.domain.retrieval.query_contracts import (
 # 工具接受的顶层参数。多一个都拒——1.0 用它拦住模型自己发明的 ``scope_id``。
 ARGUMENT_KEYS = frozenset({"operation", "subject", "group_by", "filters"})
 FILTER_KEYS = frozenset({"time", "media", "place", "person"})
-MEDIA_VALUES = frozenset({"image", "video"})
+MEDIA_VALUES = frozenset({"image", "video", "text"})
 
 
 class FactOperation(StrEnum):

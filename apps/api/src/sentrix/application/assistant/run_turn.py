@@ -32,7 +32,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -47,8 +47,8 @@ from sentrix.application.assistant.goal_planner import (
     GoalPlanner,
     PlannerResult,
 )
-from sentrix.application.assistant.tools import (
-    AssistantToolbox,
+from sentrix.application.assistant.memory_adapter import MemoryToolAdapter
+from sentrix.application.assistant.tool_outcome import (
     DeliveredPhotos,
     ToolOutcome,
     is_empty_result,
@@ -101,6 +101,7 @@ from sentrix.domain.assistant.request_context import (
     release_slot,
     reset_output_budget_override,
     set_output_budget_override,
+    turn_identity,
 )
 from sentrix.domain.assistant.task_state import ACTING, TaskState, ToolCallRecord
 from sentrix.domain.assistant.tool_policy import MAX_CONSECUTIVE_FAILURES, ToolAction, ToolPolicy
@@ -113,7 +114,7 @@ from sentrix.domain.assistant.tools import (
 )
 from sentrix.domain.errors import DomainError
 from sentrix.domain.media.memory_refs import VIDEO_SOURCE_KINDS
-from sentrix.domain.media.ports import ObservationRepository, OperationControl
+from sentrix.domain.media.ports import OperationControl
 from sentrix.domain.media.progress import OperationCancelled
 
 log = logging.getLogger("sentrix.assistant.run_turn")
@@ -135,9 +136,11 @@ SYSTEM_PROMPT = """你是这个家庭相册的图片与视频记忆助手。用�
 【检索与读取】
 - 需要照片、视频或记忆时必须先检索，不要凭印象回答。只使用工具返回的事实，不编造数字、日期、人名或地点。
 - search_memories 的 event 结果是视频片段描述（与图片事件同字段），asset 结果（含视频）是关键帧；图片 content 是有界预览（event 的 members/content_items 最多 4 条、单条文本 300 字；asset 的 OCR/正文也有截断）；视频对象正文完整返回，content_complete=false 时按提示读取，不静默截断。
+- 查邮件/文档用 search_memories(granularity=asset, modalities=["text"])，用原始语言、标题或编号检索。
+- read_memory 按页返回原文、字符位置及来源 ID。混合题另查图片/视频，再对照证据。用 final_answer.source_citations 引用实际读到的文字范围。需要交付文件时填写 selected_object_handles。
 - read_memory 同时支持图片与视频、事件与资产；完整 OCR/正文/成员/关联/转写必须用它读取（事件成员用 relation=assets），不要假设预览就是全文；检索候选不等于已经读过。
 - 视频的语音内容只来自片段转写（segments/transcript）；画面 caption 不能当语音证据，OCR 也不能证明谁在说话。
-- 记忆描述是中文：检索词优先用简体中文实词（人名、地名等专名可保留原文）；用户用外文提问时，先把关键概念译成中文再检索。
+- 图像/视频描述多为中文，检索视觉内容可将外语概念译成中文，并保留实体名；查邮件正文时使用原文词组。
 - 问题含日期/上周/去年/某月时，时间条件必须放进 filters.time（例如 filters.time="2024年4月"）；只把日期写进 query 文本不会参与时间过滤。
 - 需要权威 OCR/完整正文/成员资产时先 read_memory；需要看图确认菜单/招牌/图中文字/服饰/动作等细节时，用 inspect_asset 对图片资产或已有视频关键帧做一次临时查看，不要只凭预览或摘要断定“看不出来”。inspect_asset 只精读已有帧；原视频只返回 read 入口，不默认第一帧、不自动抽帧、不把整片发给模型。
 - 事件正文只在发布快照与当前成员一致时作为当前内容；stale_reason 时以实时字段为准并说明摘要未更新。
@@ -422,17 +425,32 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
         for obj in returned_objects
         if isinstance(obj, dict) and (obj.get("object_id") or obj.get("asset_id"))
     ]
-    answer_references = [
-        {
-            "result_set_id": record.observation.get("result_set_id"),
-            "handle": str(handle),
-        }
-        for record in state.records
-        if record.status == "ok" and record.tool == "final_answer"
-        for handle in record.observation.get("source_citations") or []
-        if str(handle).strip()
-    ]
+    reference_sets: dict[str, set[str]] = {}
+    for record in search_records:
+        for item in record.observation.get("objects", ()):
+            if isinstance(item, Mapping) and item.get("object_id"):
+                reference_sets.setdefault(item["object_id"], set()).add(record.observation["result_set_id"])
+    answer_references = []
+    for record in state.records:
+        if record.status != "ok" or record.tool != "final_answer":
+            continue
+        for reference in record.observation.get("citation_details", ()):
+            sets = reference_sets.get(reference.get("event_id") or reference.get("asset_id"), set())
+            prefix = reference["handle"].partition(":")[0]
+            set_id = prefix if prefix in sets else next(iter(sets)) if len(sets) == 1 else None
+            answer_references.append({"result_set_id": set_id, **reference})
+    receipt_trace = {}
+    for call in reversed(calls):
+        diagnostics = call.get("diagnostics") or {}
+        if diagnostics.get("error_category") == "model_receipt_hold":
+            receipt_trace["model_receipt_hold"] = {
+                "receipt_id": diagnostics["receipt_id"],
+                "state": diagnostics["receipt_state"],
+                "provider_error": diagnostics.get("provider_error", ""),
+            }
+            break
     return {
+        **receipt_trace,
         "model_calls": calls,
         "planner": {
             # ``fallback_reason`` 为空 = 规划器正常答了；非空 = 它退回了规则/失败。
@@ -480,6 +498,7 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
             {
                 "object_kind": item.object_kind,
                 "object_id": item.event_id or item.asset_id,
+                "source_id": item.source_id,
                 "handle": item.handle,
                 "document_id": item.document_id,
                 "source_kind": item.source_kind,
@@ -493,10 +512,17 @@ def _turn_trace(session: _Session, planned: PlannerResult | None) -> Mapping[str
         "retrieved_candidates": list(state.retrieved_candidates),
         "candidate_objects": candidate_objects,
         "answer_references": answer_references,
+        "source_handles": [
+            {"token": row["ref_token"], "handle": row.get("handle"), "object_id": row.get("object_id"),
+             "root_asset_id": row.get("root_asset_id") or (row.get("object_id") if row.get("object_kind") == "asset" else "")}
+            for call in search_records
+            for row in call.model_visible.get("objects", ())
+            if isinstance(row, Mapping) and row.get("ref_token")
+        ],
         "source_reads": [
-            dict(record.observation)
-            for record in state.records
-            if record.tool == "read_source_text" and record.status == "ok"
+            dict(record.observation.get("source_read") or record.observation)
+            for record in state.records if record.status == "ok"
+            and (record.tool == "read_source_text" or record.observation.get("source_read"))
         ],
         "retrieval_observations": {
             "version": 1,
@@ -613,6 +639,19 @@ def _read_returned_spoken_transcript(record: ToolCallRecord) -> bool:
     return isinstance(native, Mapping) and bool(str(native.get("transcript") or "").strip())
 
 
+def _read_evidence_types(record: ToolCallRecord) -> tuple[EvidenceType, ...]:
+    types = set(TOOLS_BY_NAME["read_memory"].satisfies)
+    if not record.observation.get("source_read"):
+        types.discard(EvidenceType.SOURCE_TEXT)
+    else:
+        types.difference_update({EvidenceType.PHOTO_SET, EvidenceType.PHOTO_IDENTITY})
+    if not _read_returned_visible_text(record):
+        types.discard(EvidenceType.VISIBLE_TEXT)
+    if not _read_returned_spoken_transcript(record):
+        types.discard(EvidenceType.SPOKEN_CONTENT)
+    return tuple(item for item in TOOLS_BY_NAME["read_memory"].satisfies if item in types)
+
+
 def _attempted_evidence_types(state: TaskState) -> set[EvidenceType]:
     """这一轮**被调用过的工具**合起来声明能满足的证据类型。
 
@@ -626,10 +665,7 @@ def _attempted_evidence_types(state: TaskState) -> set[EvidenceType]:
             continue
         types = set(spec.satisfies)
         if record.tool == "read_memory" and record.status == "ok":
-            if not _read_returned_visible_text(record):
-                types.discard(EvidenceType.VISIBLE_TEXT)
-            if not _read_returned_spoken_transcript(record):
-                types.discard(EvidenceType.SPOKEN_CONTENT)
+            types = _read_evidence_types(record)
         attempted.update(types)
     return attempted
 
@@ -829,7 +865,7 @@ def _compact_latest_preview_round_trip(
                 limit = 420 if level == 1 else 160
                 summary = row.get("evidence_summary")
                 if isinstance(summary, str) and len(summary) > limit:
-                    tool = "read_source_text" if row.get("media_kind") == "text" else "inspect_photo"
+                    tool = "read_memory" if row.get("media_kind") == "text" else "inspect_asset"
                     row["evidence_summary"] = summary[:limit] + f"…[需完整内容时调用 {tool}]"
             else:
                 # Final safe pass: retain every candidate handle, timestamp and full ASR
@@ -852,7 +888,7 @@ def _compact_latest_preview_round_trip(
                 row = {key: value for key, value in row.items() if key in keep}
                 summary = row.get("evidence_summary")
                 if isinstance(summary, str) and len(summary) > 72:
-                    tool = "read_source_text" if row.get("media_kind") == "text" else "inspect_photo"
+                    tool = "read_memory" if row.get("media_kind") == "text" else "inspect_asset"
                     row["evidence_summary"] = summary[:72] + f"…[{tool}]"
             rows.append(row)
         compacted["preview"] = rows
@@ -1033,10 +1069,10 @@ class RunTurn:
         model: ChatModel,
         conversations: ConversationRepository,
         turns: TurnRepository,
-        toolbox: AssistantToolbox,
+        toolbox: MemoryToolAdapter,
         profile: TurnProfile = DEFAULT_PROFILE,
         operation_control: OperationControl | None = None,
-        observations: ObservationRepository | None = None,
+        has_source_text: Callable[[str], bool] | None = None,
         use_all_tools: bool = False,
     ) -> None:
         self._operation_control = operation_control
@@ -1044,7 +1080,7 @@ class RunTurn:
         self._conversations = conversations
         self._turns = turns
         self._toolbox = toolbox
-        self._observations = observations
+        self._has_source_text = has_source_text
         self._profile = profile
         # 推理模式：不按证据需求剪工具，发全量契约让模型自己决定下一步。
         self._use_all_tools = use_all_tools
@@ -1236,6 +1272,7 @@ class RunTurn:
                     raise OperationCancelled("request admission fence expired")
 
             budget.on_change = persist_budget
+        identity_token = turn_identity.set(turn_id)
         budget_token = set_request_budget(budget)
 
         # 政策拒答那条出口**不经过规划**，所以 ``planned`` 可能从头到尾没被赋值。
@@ -1255,7 +1292,7 @@ class RunTurn:
                 answer = refusal
             else:
                 session.has_source_text = (
-                    self._observations is not None and self._observations.has_source_text(record.scope_id)
+                    self._has_source_text is not None and self._has_source_text(record.scope_id)
                 )
                 history = "\n".join(
                     f"{message.role.value}: {message.content}"
@@ -1329,6 +1366,7 @@ class RunTurn:
         finally:
             # 模型调用已经全部结束；租约只保护槽位，不覆盖下面的落库收尾。
             release_slot(record.conversation_id)
+            turn_identity.reset(identity_token)
             reset_request_budget(budget_token)
 
         # 收尾前给还开着的需求补上真实原因：**是试过没拿到，还是根本没试**。
@@ -1763,7 +1801,7 @@ class RunTurn:
             return messages
         arguments = dict(session.initial_search)
         call = ToolCall(
-            call_id=f"call_planner_{uuid.uuid4().hex[:10]}",
+            call_id=f"call_planner_{session.state.turn_id}",
             name="search_memories",
             arguments_json=json.dumps(arguments, ensure_ascii=False),
         )
@@ -1954,6 +1992,11 @@ class RunTurn:
                     raw_citations,
                     scope_id=state.scope_id,
                     allowed_result_set_ids=state.result_set_ids,
+                    reads=[
+                        record.observation["source_read"] for record in state.records
+                        if record.tool == "read_memory" and record.status == "ok"
+                        and record.observation.get("source_read")
+                    ],
                 )
             except ValueError as error:
                 session.pending_reminder = (
@@ -1988,6 +2031,7 @@ class RunTurn:
                     "delivered_asset_ids": [item.asset_id for item in outcome.attachments],
                     "delivered_event_ids": [item.event_id for item in outcome.attachments],
                     "source_citations": [item.handle for item in citations],
+                    "citation_details": [asdict(item) for item in citations],
                 },
                 model_visible=outcome.model_visible,
             )
@@ -2245,30 +2289,16 @@ class RunTurn:
                         for evidence_type in satisfied_types
                         if evidence_type is not EvidenceType.SPOKEN_CONTENT
                     )
-                if not isinstance(objects, (list, tuple)) or not objects:
+                if not isinstance(objects, (list, tuple)) or not any(
+                    isinstance(item, Mapping) and item.get("source_kind") != "text_asset" for item in objects
+                ):
                     satisfied_types = tuple(
                         evidence_type
                         for evidence_type in satisfied_types
                         if evidence_type is not EvidenceType.PHOTO_SET
                     )
-            if call.name == "read_memory" and not _read_returned_visible_text(
-                state.records[-1]
-            ):
-                # 没有 OCR 的读取（例如只读事件正文）不能算「读过图内文字」。
-                satisfied_types = tuple(
-                    evidence_type
-                    for evidence_type in satisfied_types
-                    if evidence_type is not EvidenceType.VISIBLE_TEXT
-                )
-            if call.name == "read_memory" and not _read_returned_spoken_transcript(
-                state.records[-1]
-            ):
-                # 画面 caption/事件摘要不是语音证据；只有真的返回片段转写才算。
-                satisfied_types = tuple(
-                    evidence_type
-                    for evidence_type in satisfied_types
-                    if evidence_type is not EvidenceType.SPOKEN_CONTENT
-                )
+            if call.name == "read_memory":
+                satisfied_types = _read_evidence_types(state.records[-1])
             for evidence_type in satisfied_types:
                 session.ledger.satisfy(evidence_type, call_id=call.call_id)
             self._tool_event(
@@ -2320,7 +2350,12 @@ class RunTurn:
         （``_merge_system_constraint``）。原生消息角色下这条约束只剩一句「别在中途插
         system」——本模块从头到尾只构造一条 system。
         """
-        system = SYSTEM_PROMPT
+        system = SYSTEM_PROMPT + (
+            "\n首搜保留问题中的原始名称、时间、精确短语；遇到空结果或证据冲突时，"
+            "指出缺少的证据，换查询或粒度再找。比较多张图片要看对应原图；"
+            "视频只能依据实际读到的画面或转写区间。列表题按需翻页，"
+            "只交付本轮实际获得的原件；用户要求来源编号时可报告公开文件名或邮件来源 ID。"
+        )
         messages = [ChatMessage(ChatRole.SYSTEM, system)]
         for message in self._history_messages(record.conversation_id, record):
             messages.append(ChatMessage(message.role, message.content))
@@ -2393,7 +2428,12 @@ class RunTurn:
         # **不带任何工具**：这一问的目的就是让模型把话说出来，不是让它再查一轮
         # （``specs`` 传空元组，模型没有可调的东西）。也不重放历史——走到这里说明
         # 前面已经塌了，把塌掉的过程再喂一遍只会让它重蹈覆辙。
-        system = SYSTEM_PROMPT
+        system = SYSTEM_PROMPT + (
+            "\n首搜保留问题中的原始名称、时间、精确短语；遇到空结果或证据冲突时，"
+            "指出缺少的证据，换查询或粒度再找。比较多张图片要看对应原图；"
+            "视频只能依据实际读到的画面或转写区间。列表题按需翻页，"
+            "只交付本轮实际获得的原件；用户要求来源编号时可报告公开文件名或邮件来源 ID。"
+        )
         messages = [
             ChatMessage(ChatRole.SYSTEM, system),
             ChatMessage(ChatRole.USER, session.state.question),

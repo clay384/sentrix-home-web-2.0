@@ -23,14 +23,16 @@ from __future__ import annotations
 from sentrix.domain.retrieval.ports import VectorRepository
 
 
-def scheme_drift_reason(vectors: VectorRepository, *, space: str, model_name: str) -> str:
+def scheme_drift_reason(
+    vectors: VectorRepository, *, space: str, model_name: str, scope_id: str | None = None
+) -> str:
     """当前方案在这个 space 里一条向量都没有、而 space 并非空时，给一句能照着做的原因。
 
     返回空串表示没问题（包括「这个 space 本来就是空的」）。
     """
-    if vectors.count(space=space, model_name=model_name) > 0:
+    if vectors.count(space=space, model_name=model_name, scope_id=scope_id) > 0:
         return ""
-    stored = vectors.count(space=space)
+    stored = vectors.count(space=space, scope_id=scope_id)
     if stored == 0:
         return ""
     # 带上补救动作。1.0 ``consistency.py`` 的异常消息就是这么写的——一条只说

@@ -149,7 +149,7 @@ from sentrix.infrastructure.models.legacy import (
     ChineseClipSidecarEmbedder,
     LegacyEmbeddingHealthProbe,
 )
-from sentrix.infrastructure.models.reranker import BgeSidecarReranker
+from sentrix.infrastructure.models.reranker import BgeSidecarReranker, QwenVLSidecarReranker
 from sentrix.infrastructure.models.speech_http import HttpSpeechRecognizer
 from sentrix.infrastructure.models.visual_utility import OpenAIVisualEvidenceUtility
 from sentrix.infrastructure.models.wemm import WeMMSidecarEmbedder
@@ -512,6 +512,8 @@ class Container:
             vision_payload.setdefault("allow_id_slot", False)
             vision_payload.setdefault("allow_chat_template_kwargs", False)
             chat_retry = {"max_attempts": 3, **dict(chat_role.retry)}
+            if chat_retry.get("receipt_directory"):
+                chat_retry["receipt_directory"] = str(settings.data_dir / str(chat_retry["receipt_directory"]))
             chat_timeout = chat_role.timeout_s
             vision_timeout = vision_role.timeout_s
             chat_budget = ModelBudget(
@@ -592,7 +594,11 @@ class Container:
         else:
             # 统一多模态嵌入侧车。**两个槽指向同一个实例**（W1 起方案是统一空间）：
             # 建两个实例会让侧车那侧显存翻倍，熔断计数也会各自漂移。
-            wemm_embedder = WeMMSidecarEmbedder(settings.wemm_url)
+            wemm_embedder = (
+                WeMMSidecarEmbedder.wemm9b(settings.wemm_url, timeout_s=settings.wemm9b_timeout_s)
+                if settings.embedding_scheme == "wemm9b"
+                else WeMMSidecarEmbedder(settings.wemm_url)
+            )
             visual_embedder = wemm_embedder
             text_embedder = wemm_embedder
             embedding_health = wemm_embedder
@@ -634,9 +640,11 @@ class Container:
         # 重排侧车同样只构造 HTTP 客户端。**空 URL 就是没有重排**，不是「默认去连
         # 某个地址」——没有侧车的部署不该在每次查询里先付一次连接失败。
         reranker_url = settings.reranker_url.strip()
-        reranker: Reranker | None = (
-            BgeSidecarReranker(reranker_url, timeout_s=settings.rerank_timeout_s) if reranker_url else None
-        )
+        reranker: Reranker | None = None
+        if settings.embedding_scheme == "wemm9b" and reranker_url:
+            reranker = QwenVLSidecarReranker(reranker_url, timeout_s=settings.rerank_timeout_s)
+        elif reranker_url:
+            reranker = BgeSidecarReranker(reranker_url, timeout_s=settings.rerank_timeout_s)
         log.info(
             "重排=%s top_k=%d",
             f"{reranker.model_id} @ {reranker_url}" if reranker else "关闭",

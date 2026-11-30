@@ -171,3 +171,35 @@ def test_xmp_is_read_from_image_and_mp4_packets(tmp_path):
         address = read_source_address(path)
         assert address.precise_address == "Hobson & Co"
         assert address.address_source == "atm_geocoding_cache"
+
+
+def test_text_tool_pages_are_bound_to_the_current_scope_and_read_range(client):
+    from datetime import UTC, datetime
+
+    from sentrix.bootstrap.assistant_wiring import build_run_turn
+    from sentrix.domain.assistant.tools import SOURCE_TEXT_PAGE_CHARS
+
+    record = {"external_source_id": "letter-42", "text": "A" * SOURCE_TEXT_PAGE_CHARS + "TICKET-953"}
+    result = client.post("/api/v1/documents/import", data={"scope_id": "letters"},
+                         files={"file": ("docs.jsonl", json.dumps(record).encode(), "text/plain")})
+    assert result.json()["failed"] == 0, result.text
+    tools = build_run_turn(client.app.state.container)._toolbox
+    now = datetime.now(UTC)
+    found = tools.execute("search_memories", {"modalities": ["text"], "query": "TICKET-953",
+                          "match": "exact", "filters": {"fields": ["source_text"]}},
+                          scope_id="letters", now=now)
+    assert found.ok and found.model_visible["objects"], found.model_visible
+    token = found.model_visible["objects"][0]["ref_token"]
+    def read(scope, **args):
+        return tools.execute("read_memory", {"ref_token": token, **args}, scope_id=scope, now=now)
+    first = read("letters")
+    assert first.ok and len(first.model_visible["content"]["text"]) == SOURCE_TEXT_PAGE_CHARS
+    assert not read("elsewhere").ok
+    second = read("letters", continuation=first.model_visible["continuation"]["token"])
+    assert second.ok and second.model_visible["content"]["text"] == "TICKET-953"
+    citation = [{"ref_token": token, "offset": SOURCE_TEXT_PAGE_CHARS,
+                 "end_offset": SOURCE_TEXT_PAGE_CHARS + len("TICKET-953")}]
+    with pytest.raises(ValueError):
+        tools.cite_objects(citation, scope_id="letters", reads=[first.observation["source_read"]])
+    accepted = tools.cite_objects(citation, scope_id="letters", reads=[second.observation["source_read"]])
+    assert [(item.source_id, item.excerpt) for item in accepted] == [("letter-42", "TICKET-953")]
