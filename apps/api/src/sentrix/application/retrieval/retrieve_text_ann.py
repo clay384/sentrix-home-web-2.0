@@ -36,9 +36,7 @@ from sentrix.domain.retrieval import scheme
 from sentrix.domain.retrieval.fusion import fuse
 from sentrix.domain.retrieval.models import CandidateHit
 from sentrix.domain.retrieval.ports import TextEmbedder, VectorHit, VectorRepository
-from sentrix.infrastructure.persistence.repositories.scope_versions import (
-    memoized_embed_query,
-)
+from sentrix.domain.retrieval.query_embedding import memoized_embed_query
 
 # 与写入侧 ``IndexObservationText`` 同一个字面量。两处各写一遍是有代价的，
 # 但它比「从写入用例 import 一个常量」好：召回侧不该依赖写入侧的模块。

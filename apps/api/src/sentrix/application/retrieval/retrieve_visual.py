@@ -34,9 +34,7 @@ from sentrix.domain.retrieval.ports import (
     VectorRepository,
     VisualEmbedder,
 )
-from sentrix.infrastructure.persistence.repositories.scope_versions import (
-    memoized_embed_query,
-)
+from sentrix.domain.retrieval.query_embedding import memoized_embed_query
 
 log = logging.getLogger("sentrix.retrieval.visual")
 

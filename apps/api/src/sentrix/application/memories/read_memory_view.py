@@ -64,7 +64,7 @@ from sentrix.domain.memories.ports import (
 )
 from sentrix.domain.places.models import Place
 from sentrix.domain.places.ports import AssetPlaceRepository
-from sentrix.infrastructure.persistence.repositories.scope_versions import SqliteScopeVersions
+from sentrix.domain.retrieval.ports import ScopeVersions
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +202,7 @@ class ReadMemoryViews:
         participants: EventParticipantRepository,
         faces: FaceRepository,
         places: AssetPlaceRepository,
-        versions: SqliteScopeVersions,
+        versions: ScopeVersions,
         video: VideoMemoryViews | None = None,
     ) -> None:
         self._assets = assets

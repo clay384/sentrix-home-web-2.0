@@ -59,11 +59,8 @@ from sentrix.domain.retrieval.memory_search import (
     encode_continuation,
 )
 from sentrix.domain.retrieval.models import CandidateHit
-from sentrix.domain.retrieval.ports import LexicalSearch
-from sentrix.infrastructure.persistence.repositories.scope_versions import (
-    SqliteScopeVersions,
-    query_embedding_turn,
-)
+from sentrix.domain.retrieval.ports import LexicalSearch, ScopeVersions
+from sentrix.domain.retrieval.query_embedding import query_embedding_turn
 
 _STATUS = {
     "ok": ChannelStatus.OK,
@@ -97,7 +94,7 @@ class SearchMemories:
         events: EventRepository,
         event_search: SearchEventDocuments,
         views: ReadMemoryViews,
-        versions: SqliteScopeVersions,
+        versions: ScopeVersions,
         compiler: MemoryQueryCompiler,
         assets: AssetRepository,
         video: SearchVideoMemories | None = None,

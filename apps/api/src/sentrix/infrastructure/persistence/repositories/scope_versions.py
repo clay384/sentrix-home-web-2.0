@@ -14,10 +14,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from sentrix.domain.retrieval.ports import ScopeVersion as ScopeVersion
 from sentrix.domain.retrieval.query_embedding import (
     QueryEmbedder as QueryEmbedder,
 )
@@ -43,14 +42,6 @@ INDEX_NAMES = (
     "video_memory",
     "memory_source_search",
 )
-
-
-@dataclass(frozen=True, slots=True)
-class ScopeVersion:
-    scope_id: str
-    content_generation: int
-    index_generations: Mapping[str, int] = field(default_factory=dict)
-    updated_at: str = ""
 
 
 def _now() -> str:

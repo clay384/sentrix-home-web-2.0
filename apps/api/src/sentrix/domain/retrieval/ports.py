@@ -24,6 +24,22 @@ from sentrix.domain.retrieval.structured_query import AssetSample, GroupCount, S
 
 
 @dataclass(frozen=True, slots=True)
+class ScopeVersion:
+    scope_id: str
+    content_generation: int
+    index_generations: Mapping[str, int] = field(default_factory=dict)
+    updated_at: str = ""
+
+
+class ScopeVersions(Protocol):
+    """Read the content and index generations used by retrieval and memory views."""
+
+    def get(self, scope_id: str) -> ScopeVersion: ...
+
+    def cacheable(self, scope_id: str) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
 class VectorRecord:
     """一条待写入的向量。``(space, source_type, source_id, model_name)`` 唯一。"""
 
