@@ -149,7 +149,9 @@ class QueryBody(ScopedRequest[EvidenceArguments]):
     """Read a persisted result-set token or a versioned reference in its original scope."""
 
 
-SearchBody = Annotated[SemanticSearchBody | EntitySearchBody | AggregateSearchBody, Field(discriminator="mode")]
+SearchBody = Annotated[
+    SemanticSearchBody | EntitySearchBody | AggregateSearchBody, Field(discriminator="mode")
+]
 
 
 class SearchCoverage(WireObject):
@@ -252,7 +254,16 @@ class QueryTrace(WireObject):
     memory_operation: str
 
 
+class EntityTrace(QueryTrace):
+    memory_operation: Literal["Search/entity"]
+
+
+class AggregateTrace(QueryTrace):
+    memory_operation: Literal["Search/aggregate"]
+
+
 class SemanticTrace(QueryTrace):
+    memory_operation: Literal["Search/semantic"]
     result_set_id: str
     candidate_count: int
     returned: int
@@ -270,6 +281,7 @@ class SourceRead(WireObject):
 
 
 class EvidenceTrace(QueryTrace):
+    memory_operation: Literal["GetEvidence"]
     ref: ObjectReference
     returned_asset_ids: list[str]
     source_read: SourceRead | None = None
@@ -303,8 +315,8 @@ class FailedQuery(BaseModel):
 
 
 SemanticResponse = SuccessfulQuery[SemanticData, SemanticTrace]
-EntityResponse = SuccessfulQuery[EntityData, QueryTrace]
-AggregateResponse = SuccessfulQuery[AggregateData, QueryTrace]
+EntityResponse = SuccessfulQuery[EntityData, EntityTrace]
+AggregateResponse = SuccessfulQuery[AggregateData, AggregateTrace]
 EvidenceResponse = SuccessfulQuery[EvidenceData, EvidenceTrace]
 MemoryQueryResult = SemanticResponse | EntityResponse | AggregateResponse | FailedQuery
 

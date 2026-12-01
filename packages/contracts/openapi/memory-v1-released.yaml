@@ -1,0 +1,440 @@
+# Frozen query surfaces from the published OpenAPI. Display-only metadata omitted.
+x-sentrix-release: 9d395cf4a0c99d46d33ae7c9688b4bdd8ddec9b7
+paths:
+  /api/v1/search:
+    get:
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+          default: ''
+      - name: scope_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 20
+      - name: time_range
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 60
+          default: ''
+      - name: person
+        in: query
+        required: false
+        schema:
+          type: array
+          items:
+            type: string
+          default: []
+      - name: person_id
+        in: query
+        required: false
+        schema:
+          type: array
+          items:
+            type: string
+          default: []
+      - name: description
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+          default: ''
+      - name: place
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 60
+          default: ''
+      - name: media_type
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 20
+          default: ''
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainErrorResponse'
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/search:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/memory/evidence:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryQueryResult'
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryHTTPError'
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+components:
+  schemas:
+    SearchResponse:
+      properties:
+        query:
+          type: string
+        backend:
+          type: string
+        degraded:
+          type: boolean
+        degraded_reason:
+          type: string
+        authoritative_vectors:
+          type: integer
+        excluded_count:
+          type: integer
+          default: 0
+        channel_trace:
+          items:
+            $ref: '#/components/schemas/ChannelTrace'
+          type: array
+          default: []
+        items:
+          items:
+            $ref: '#/components/schemas/SearchHit'
+          type: array
+      type: object
+      required:
+      - query
+      - backend
+      - degraded
+      - degraded_reason
+      - authoritative_vectors
+      - items
+    ChannelTrace:
+      properties:
+        channel:
+          type: string
+        status:
+          type: string
+        candidate_count:
+          type: integer
+        latency_ms:
+          type: number
+        backend:
+          type: string
+          default: ''
+        reason:
+          type: string
+          default: ''
+      type: object
+      required:
+      - channel
+      - status
+      - candidate_count
+      - latency_ms
+    SearchHit:
+      properties:
+        asset:
+          $ref: '#/components/schemas/AssetSummary'
+        score:
+          type: number
+        channels:
+          additionalProperties:
+            type: integer
+          type: object
+        raw_scores:
+          additionalProperties:
+            type: number
+          type: object
+        matched_fields:
+          items:
+            type: string
+          type: array
+        matched_occurrences:
+          items:
+            $ref: '#/components/schemas/OccurrenceMatch'
+          type: array
+        evidence_refs:
+          items:
+            type: string
+          type: array
+        source_revision:
+          type: integer
+          default: 0
+      type: object
+      required:
+      - asset
+      - score
+      - channels
+      - raw_scores
+    AssetSummary:
+      properties:
+        id:
+          type: string
+        file_name:
+          type: string
+        media_type:
+          type: string
+        mime_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+        size_bytes:
+          type: integer
+        status:
+          type: string
+        captured_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+        gps:
+          anyOf:
+          - additionalProperties:
+              type: number
+            type: object
+          - type: 'null'
+        place:
+          type: string
+          default: ''
+        derived_kind:
+          anyOf:
+          - type: string
+          - type: 'null'
+        parent_asset_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+        source_timestamp_sec:
+          anyOf:
+          - type: number
+          - type: 'null'
+        external_source_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+        source_metadata:
+          additionalProperties: true
+          type: object
+          default: {}
+      type: object
+      required:
+      - id
+      - file_name
+      - media_type
+      - mime_type
+      - size_bytes
+      - status
+      - captured_at
+      - gps
+    OccurrenceMatch:
+      properties:
+        face_instance_id:
+          type: string
+        asset_id:
+          type: string
+        observation_id:
+          type: string
+        person_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+        display_label:
+          type: string
+        identity_state:
+          type: string
+        bbox:
+          items:
+            type: number
+          type: array
+        description:
+          type: string
+        matched_fields:
+          items:
+            type: string
+          type: array
+        evidence_refs:
+          items:
+            type: string
+          type: array
+        source_revision:
+          type: integer
+      type: object
+      required:
+      - face_instance_id
+      - asset_id
+      - observation_id
+      - person_id
+      - display_label
+      - identity_state
+      - bbox
+      - description
+      - matched_fields
+      - evidence_refs
+      - source_revision
+    DomainErrorResponse:
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        detail:
+          additionalProperties: true
+          type: object
+      type: object
+      required:
+      - code
+      - message
+      - detail
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          type: array
+      type: object
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+        msg:
+          type: string
+        type:
+          type: string
+        input: {}
+        ctx:
+          type: object
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+    SearchBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+        arguments:
+          additionalProperties: true
+          type: object
+        mode:
+          $ref: '#/components/schemas/SearchMode'
+      type: object
+      required:
+      - scope_id
+      - arguments
+      - mode
+    SearchMode:
+      type: string
+      enum:
+      - semantic
+      - entity
+      - aggregate
+    MemoryQueryResult:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+        ok:
+          type: boolean
+        result:
+          additionalProperties: true
+          type: object
+        trace:
+          additionalProperties: true
+          type: object
+        error:
+          type: string
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+    QueryBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+        arguments:
+          additionalProperties: true
+          type: object
+      type: object
+      required:
+      - scope_id
+      - arguments
+    MemoryHTTPError:
+      properties:
+        detail:
+          type: string
+      type: object
+      required:
+      - detail

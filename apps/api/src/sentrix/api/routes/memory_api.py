@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
@@ -25,16 +27,20 @@ from sentrix.api.schemas.memory_api import (
     SearchBody,
     SemanticResponse,
 )
-from sentrix.application.memory_api import MEMORY_API_VERSION, MemoryQueryAPI, MemoryReply, SearchMode
+from sentrix.application.memory_api import MEMORY_API_VERSION, MemoryQueryAPI, SearchMode
 from sentrix.application.memory_requests import run_evidence, run_search
 from sentrix.bootstrap.container import Container
 from sentrix.bootstrap.memory_wiring import build_memory_writer, embedding_profile
+
+if TYPE_CHECKING:
+    from sentrix.application.memory_api import MemoryErrorReply, MemoryReply
+
 
 router = APIRouter(prefix="/memory", tags=["memory api v1"])
 Scope = Query(..., min_length=1, max_length=64)
 
 
-def _public(outcome: MemoryReply[object]) -> dict[str, object]:
+def _public(outcome: MemoryReply[object, Mapping[str, object]] | MemoryErrorReply) -> dict[str, object]:
     return {
         "api_version": MEMORY_API_VERSION,
         "ok": outcome.ok,
@@ -60,7 +66,9 @@ def search(body: SearchBody, memory: MemoryQueryAPI = Depends(get_memory_query))
         failure = FailedQuery.model_validate(_public(outcome))
         status = {"scope_embedding_mismatch": 409, "retrieval_unavailable": 503}.get(outcome.error)
         if status is not None:
-            return JSONResponse(status_code=status, content=failure.model_dump(mode="json", exclude_unset=True))
+            return JSONResponse(
+                status_code=status, content=failure.model_dump(mode="json", exclude_unset=True)
+            )
         return failure
     model = {
         SearchMode.SEMANTIC: SemanticResponse,

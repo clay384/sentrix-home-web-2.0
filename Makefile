@@ -1,7 +1,7 @@
 PY := .venv/bin/python
 PIP := .venv/bin/pip
 
-.PHONY: help install lint format format-check typecheck arch photobench-check test test-unit test-contract test-integration test-real ci-real coverage check-docs web-check ci dev photobench-dev web-dev install-services start stop restart status
+.PHONY: help install lint format format-check typecheck arch photobench-check test test-unit test-contract test-integration test-real ci-real coverage check-memory-contract check-docs web-check ci dev photobench-dev web-dev install-services start stop restart status
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-18s %s\n", $$1, $$2}'
@@ -83,10 +83,13 @@ ci-real: ci test-real ## 日常门禁加全部真实环境专项（需预先备�
 coverage: ## 日常 domain + application 覆盖率门禁（≥85%，不降低阈值）
 	.venv/bin/pytest -m "not real_environment" --cov --cov-report=term-missing
 
-check-docs: ## 文档防腐校验
+check-memory-contract: ## 比对运行时代码、发布 OpenAPI 与两份冻结的查询契约
+	$(PY) scripts/export_openapi.py --check
+	$(PY) scripts/check_memory_api_compat.py
+
+check-docs: check-memory-contract ## 文档防腐校验
 	$(PY) scripts/check_capability_map.py
 	$(PY) scripts/check_module_map.py
-	$(PY) scripts/export_openapi.py --check
 	# PhotoBench 是第二个发行包，有自己的一份 openapi 契约（S9c · T925 的一半）。
 	# 只跑 sentrix 那份等于说「第二个包的服务面没有契约」——前端（S10）从哪一份生成
 	# 客户端，取决于这两条都有人守。
