@@ -5,28 +5,35 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, cast, overload
 
 from sentrix.application.gallery_contract import GallerySearchRequest, GallerySearchResult
 from sentrix.application.memory_api import (
     MEMORY_API_VERSION,
-    AggregateValue,
-    DeliveryResult,
+    AggregateQuery,
+    AggregateReply,
+    DeliveryReply,
     EvidenceCitation,
-    EvidencePage,
     EvidenceRead,
     EvidenceReadReceipt,
+    EvidenceReply,
     InspectInput,
-    Inspection,
+    InspectionReply,
     MemoryAttachment,
+    MemoryErrorReply,
+    MemoryFailure,
     MemoryReply,
-    PersonProfile,
     PersonQuery,
+    PersonReply,
+    QueryTrace,
     RejectedQuery,
     SearchMode,
     SearchQuery,
-    SemanticPage,
+    SearchReply,
     SemanticQuery,
+    SemanticReply,
+    SourceTextRead,
+    SourceTextReply,
 )
 from sentrix.application.memory_engine.tool_reads import MemoryReadTools
 from sentrix.application.memory_engine.tools import AssistantToolbox
@@ -52,16 +59,24 @@ def _public_fields(value):
     return value
 
 
-def _response(result: ToolOutcome, operation: str = "") -> MemoryReply:
-    trace = _public_fields(result.observation)
-    if operation:
-        trace.update(memory_api_version=MEMORY_API_VERSION, memory_operation=operation)
-    return MemoryReply(
-        data=_public_fields(result.model_visible),
-        trace=trace,
-        error=result.failure_reason,
-        attachments=tuple(MemoryAttachment(**asdict(item)) for item in result.attachments),
-    )
+def _response(
+    result: ToolOutcome, operation: str
+) -> MemoryReply[Mapping[str, object], Mapping[str, object]] | MemoryErrorReply:
+    trace = {
+        **_public_fields(result.observation),
+        "memory_api_version": MEMORY_API_VERSION,
+        "memory_operation": operation,
+    }
+    data = _public_fields(result.model_visible)
+    attachments = tuple(MemoryAttachment(**asdict(item)) for item in result.attachments)
+    if not result.ok:
+        return MemoryErrorReply(
+            data=cast(MemoryFailure, data),
+            trace=cast(QueryTrace, trace),
+            error=result.failure_reason,
+            attachments=attachments,
+        )
+    return MemoryReply(data=data, trace=trace, attachments=attachments)
 
 
 class NativeMemoryQuery:
@@ -82,9 +97,16 @@ class NativeMemoryQuery:
     def search_assets(self, request: GallerySearchRequest) -> GallerySearchResult:
         return self._gallery.search_assets(request)
 
-    def search(
-        self, request: SearchQuery, *, scope_id: str, now: datetime
-    ) -> MemoryReply[SemanticPage | PersonProfile | AggregateValue]:
+    @overload
+    def search(self, request: SemanticQuery, *, scope_id: str, now: datetime) -> SemanticReply: ...
+    @overload
+    def search(self, request: PersonQuery, *, scope_id: str, now: datetime) -> PersonReply: ...
+    @overload
+    def search(self, request: AggregateQuery, *, scope_id: str, now: datetime) -> AggregateReply: ...
+    @overload
+    def search(self, request: RejectedQuery, *, scope_id: str, now: datetime) -> MemoryErrorReply: ...
+
+    def search(self, request: SearchQuery, *, scope_id: str, now: datetime) -> SearchReply:
         if isinstance(request, RejectedQuery):
             mode = request.mode
         elif isinstance(request, SemanticQuery):
@@ -98,7 +120,7 @@ class NativeMemoryQuery:
                 self._verify_scope_embedding(scope_id)
             if isinstance(request, RejectedQuery):
                 if mode == SearchMode.AGGREGATE:
-                    return MemoryReply(
+                    return MemoryErrorReply(
                         data={"status": request.detail, "reason": request.reason},
                         error=request.reason,
                         trace={
@@ -125,16 +147,23 @@ class NativeMemoryQuery:
             result = failure("retrieval_unavailable", str(error))
         except ValueError as error:
             result = failure("invalid_search_request", str(error))
-        return _response(result, "Search/" + mode)
+        return cast(SearchReply, _response(result, "Search/" + mode))
 
-    def get_evidence(self, request: EvidenceRead, *, scope_id: str) -> MemoryReply[EvidencePage]:
-        if request.access == "published":
-            result = self._reads.read_published(request.selection, scope_id=scope_id)
-        elif request.access == "source_text":
+    @overload
+    def get_evidence(self, request: EvidenceRead, *, scope_id: str) -> EvidenceReply: ...
+    @overload
+    def get_evidence(self, request: SourceTextRead, *, scope_id: str) -> SourceTextReply: ...
+
+    def get_evidence(
+        self, request: EvidenceRead | SourceTextRead, *, scope_id: str
+    ) -> EvidenceReply | SourceTextReply:
+        if isinstance(request, SourceTextRead):
             result = self._handlers.read_source_text(request.selection, scope_id=scope_id)
+        elif request.access == "published":
+            result = self._reads.read_published(request.selection, scope_id=scope_id)
         else:
             result = self._reads.read(request.selection, scope_id=scope_id)
-        return _response(result, "GetEvidence")
+        return cast(EvidenceReply | SourceTextReply, _response(result, "GetEvidence"))
 
 
 class NativeAssetAccess:
@@ -144,8 +173,10 @@ class NativeAssetAccess:
         self._handlers = handlers
         self._reads = reads
 
-    def inspect(self, request: InspectInput, *, scope_id: str) -> MemoryReply[Inspection]:
-        return _response(self._reads.inspect(request, scope_id=scope_id), "InspectAsset")
+    def inspect(self, request: InspectInput, *, scope_id: str) -> InspectionReply:
+        return cast(
+            InspectionReply, _response(self._reads.inspect(request, scope_id=scope_id), "InspectAsset")
+        )
 
     def deliver(
         self,
@@ -154,12 +185,11 @@ class NativeAssetAccess:
         *,
         scope_id: str,
         fallback_result_set_ids: Sequence[str] = (),
-    ) -> MemoryReply[DeliveryResult]:
-        return _response(
-            self._handlers.deliver_selection(
-                result_set_id, selection, scope_id=scope_id, fallback_result_set_ids=fallback_result_set_ids
-            )
+    ) -> DeliveryReply:
+        result = self._handlers.deliver_selection(
+            result_set_id, selection, scope_id=scope_id, fallback_result_set_ids=fallback_result_set_ids
         )
+        return cast(DeliveryReply, _response(result, "Deliver"))
 
     def cite_objects(
         self,

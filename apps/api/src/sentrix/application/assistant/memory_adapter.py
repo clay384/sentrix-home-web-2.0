@@ -11,6 +11,7 @@ from sentrix.application.memory_api import (
     AssetAccessAPI,
     EvidenceCitation,
     EvidenceReadReceipt,
+    MemoryErrorReply,
     MemoryQueryAPI,
     MemoryReply,
     SearchMode,
@@ -22,7 +23,11 @@ from sentrix.domain.assistant.models import Attachment
 from sentrix.domain.media.delivery_selection import normalize_delivery_selection
 
 
-def _tool_result(reply: MemoryReply, *, person_lookup: bool = False) -> ToolOutcome:
+def _tool_result(
+    reply: MemoryReply[Mapping[str, object], Mapping[str, object]] | MemoryErrorReply,
+    *,
+    person_lookup: bool = False,
+) -> ToolOutcome:
     return ToolOutcome(
         observation=reply.trace,
         model_visible=reply.data,

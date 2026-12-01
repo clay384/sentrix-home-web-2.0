@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar
+from typing import Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar, overload
 
 from sentrix.application.gallery_contract import GallerySearchRequest, GallerySearchResult
 from sentrix.domain.media.delivery_selection import DeliverySelection
@@ -54,16 +54,35 @@ class RejectedQuery:
 SearchQuery = SemanticQuery | PersonQuery | AggregateQuery | RejectedQuery
 
 
-class MemoryObject(TypedDict, total=False):
-    token: str
+JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
+
+
+class MatchingChannel(TypedDict):
+    channel: str
+    status: str
+    candidate_count: int
+    backend: str
+    reason: str
+
+
+class SearchCoverage(TypedDict, total=False):
+    execution_complete: bool
+    search_partial: bool
+    scope_exhausted: bool
+    candidate_pool_exhausted: bool
+    no_match: bool
+    ranking_protocol: str
+
+
+class MemoryObject(TypedDict):
     handle: str
     ref_token: str
     delivery_ref: str
     object_id: str
-    object_kind: str
+    object_kind: Literal["asset", "event"]
     source_kind: str
-    root_asset_id: str
-    content: Mapping[str, object]
+    root_asset_id: NotRequired[str]
+    content: Mapping[str, JSONValue]
     matched_fields: list[str]
     score: float
     channels: Mapping[str, int]
@@ -74,8 +93,8 @@ class SemanticPage(TypedDict):
     objects: list[MemoryObject]
     has_more: bool
     continuation: str
-    channels: list[Mapping[str, object]]
-    coverage: Mapping[str, object]
+    channels: list[MatchingChannel]
+    coverage: SearchCoverage
     note: NotRequired[str]
 
 
@@ -93,17 +112,22 @@ class PersonProfile(TypedDict):
     note: NotRequired[str]
 
 
+class FactGroup(TypedDict):
+    group: str
+    count: int
+
+
 class AggregateValue(TypedDict):
     status: Literal["ok"]
     fact_type: str
     subject: str
-    value: object
+    value: int | bool | str | list[FactGroup] | None
     total: int
     unit: str
-    rows: list[Mapping[str, object]]
-    filters_applied: Mapping[str, object]
-    samples: list[Mapping[str, object]]
-    coverage: Mapping[str, object]
+    rows: list[FactGroup]
+    filters_applied: Mapping[str, JSONValue]
+    samples: list[Mapping[str, JSONValue]]
+    coverage: Mapping[str, JSONValue]
 
 
 class RefInput(TypedDict, total=False):
@@ -127,20 +151,38 @@ class EvidenceInput(RefInput, total=False):
 @dataclass(frozen=True, slots=True)
 class EvidenceRead:
     selection: EvidenceInput
-    access: Literal["turn", "published", "source_text"] = "turn"
+    access: Literal["turn", "published"] = "turn"
 
 
-class EvidencePage(TypedDict, total=False):
-    content: Mapping[str, object]
-    continuation: Mapping[str, object]
-    deliverable_refs: list[MemoryObject]
+@dataclass(frozen=True, slots=True)
+class SourceTextRead:
+    selection: EvidenceInput
+
+
+class AssetReference(TypedDict):
+    token: str
+    object_kind: str
+    object_id: str
+
+
+class DeliveryReference(AssetReference):
+    delivery_ref: str
+
+
+class EvidencePage(TypedDict):
+    content: Mapping[str, JSONValue]
+    continuation: Mapping[str, JSONValue]
+    deliverable_refs: list[DeliveryReference]
+    note: NotRequired[str]
+
+
+class SourceTextPage(TypedDict):
     result_set_id: str
     asset_handle: str
     text: str
     offset: int
     next_offset: int | None
     total_chars: int
-    note: str
 
 
 class InspectInput(RefInput, total=False):
@@ -148,7 +190,7 @@ class InspectInput(RefInput, total=False):
 
 
 class Inspection(TypedDict):
-    asset_ref: MemoryObject
+    asset_ref: AssetReference
     asset_handle: str
     question: str
     result: Mapping[str, object]
@@ -224,21 +266,90 @@ class MemoryFailure(TypedDict, total=False):
     unsupported: list[str]
 
 
+class QueryTrace(TypedDict):
+    memory_api_version: Literal["1.0"]
+    memory_operation: str
+
+
+class SemanticTrace(QueryTrace):
+    result_set_id: str
+    candidate_count: int
+    returned: int
+    coverage: SearchCoverage
+    asset_ids: list[str]
+    event_ids: list[str]
+
+
+class VersionedReference(TypedDict):
+    object_id: str
+    object_kind: Literal["asset", "event"]
+    scope_id: str
+    source_kind: NotRequired[str]
+    root_asset_id: NotRequired[str]
+    read_fingerprint: NotRequired[str]
+    authority_fingerprint: NotRequired[str]
+    document_revision: NotRequired[int]
+    native_locator: NotRequired[Mapping[str, JSONValue]]
+
+
+class SourceReadTrace(TypedDict):
+    asset_id: str
+    scope_id: str
+    source_version: str
+    text: str
+
+
+class EvidenceTrace(QueryTrace):
+    ref: VersionedReference
+    returned_asset_ids: list[str]
+    source_read: NotRequired[SourceReadTrace]
+
+
 Result = TypeVar("Result", covariant=True)
+Trace = TypeVar("Trace", covariant=True, bound=Mapping[str, object])
 
 
 @dataclass(frozen=True, slots=True)
-class MemoryReply(Generic[Result]):
-    """The typed response data and independent execution details of one memory operation."""
+class MemoryReply(Generic[Result, Trace]):
+    """Provider success: the result and its minimum operation trace must both be supplied."""
 
-    data: Result | MemoryFailure
-    trace: Mapping[str, object] = field(default_factory=dict)
-    error: str = ""
+    data: Result
+    trace: Trace
     attachments: tuple[MemoryAttachment, ...] = ()
 
     @property
-    def ok(self) -> bool:
-        return not self.error
+    def ok(self) -> Literal[True]:
+        return True
+
+    @property
+    def error(self) -> Literal[""]:
+        return ""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryErrorReply:
+    data: MemoryFailure
+    trace: QueryTrace
+    error: str
+    attachments: tuple[MemoryAttachment, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.error:
+            raise ValueError("A failed memory operation requires an error code")
+
+    @property
+    def ok(self) -> Literal[False]:
+        return False
+
+
+SemanticReply = MemoryReply[SemanticPage, SemanticTrace] | MemoryErrorReply
+PersonReply = MemoryReply[PersonProfile, QueryTrace] | MemoryErrorReply
+AggregateReply = MemoryReply[AggregateValue, QueryTrace] | MemoryErrorReply
+SearchReply = SemanticReply | PersonReply | AggregateReply
+EvidenceReply = MemoryReply[EvidencePage, EvidenceTrace] | MemoryErrorReply
+SourceTextReply = MemoryReply[SourceTextPage, QueryTrace] | MemoryErrorReply
+InspectionReply = MemoryReply[Inspection, QueryTrace] | MemoryErrorReply
+DeliveryReply = MemoryReply[DeliveryResult, Mapping[str, object]] | MemoryErrorReply
 
 
 class MemoryBuildAPI(Protocol):
@@ -248,19 +359,27 @@ class MemoryBuildAPI(Protocol):
 
 
 class MemoryQueryAPI(Protocol):
-    def search(
-        self, request: SearchQuery, *, scope_id: str, now: datetime
-    ) -> MemoryReply[SemanticPage | PersonProfile | AggregateValue]: ...
+    @overload
+    def search(self, request: SemanticQuery, *, scope_id: str, now: datetime) -> SemanticReply: ...
+    @overload
+    def search(self, request: PersonQuery, *, scope_id: str, now: datetime) -> PersonReply: ...
+    @overload
+    def search(self, request: AggregateQuery, *, scope_id: str, now: datetime) -> AggregateReply: ...
+    @overload
+    def search(self, request: RejectedQuery, *, scope_id: str, now: datetime) -> MemoryErrorReply: ...
 
     def search_assets(self, request: GallerySearchRequest) -> GallerySearchResult: ...
 
-    def get_evidence(self, request: EvidenceRead, *, scope_id: str) -> MemoryReply[EvidencePage]: ...
+    @overload
+    def get_evidence(self, request: EvidenceRead, *, scope_id: str) -> EvidenceReply: ...
+    @overload
+    def get_evidence(self, request: SourceTextRead, *, scope_id: str) -> SourceTextReply: ...
 
     def has_source_text(self, scope_id: str) -> bool: ...
 
 
 class AssetAccessAPI(Protocol):
-    def inspect(self, request: InspectInput, *, scope_id: str) -> MemoryReply[Inspection]: ...
+    def inspect(self, request: InspectInput, *, scope_id: str) -> InspectionReply: ...
 
     def deliver(
         self,
@@ -269,7 +388,7 @@ class AssetAccessAPI(Protocol):
         *,
         scope_id: str,
         fallback_result_set_ids: Sequence[str] = (),
-    ) -> MemoryReply[DeliveryResult]: ...
+    ) -> DeliveryReply: ...
 
     def cite_objects(
         self,

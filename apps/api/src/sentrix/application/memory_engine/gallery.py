@@ -82,10 +82,12 @@ class NativeGallerySearch:
         scope = request.scope_id or ""
         linked = self._resolve_names(request.person_names, scope)
         for pid in dict.fromkeys(p.strip() for p in request.person_ids if p.strip()):
-            matching = set(self._faces.asset_ids_for_person(pid, scope_id=scope))
-            linked = (
-                tuple(aid for aid in linked if aid in matching) if linked is not None else tuple(matching)
-            )
+            matching = self._faces.asset_ids_for_person(pid, scope_id=scope)
+            if linked is None:
+                linked = matching
+            else:
+                eligible = set(matching)
+                linked = tuple(aid for aid in linked if aid in eligible)
         return linked
 
     def _occurrences(

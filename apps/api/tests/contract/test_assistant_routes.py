@@ -708,12 +708,28 @@ def test_mixed_turn_reads_email_and_delivers_only_the_requested_media(client: Te
 
 
 @pytest.mark.parametrize("engine", ["native", "replacement"])
-def test_same_agent_turn_uses_scoped_memory_and_delivery_ports(client, monkeypatch, engine):
-    """Same HTTP turn and scripted Agent for both providers; the replacement owns no Sentrix storage."""
-    from sentrix.application.memory_api import AssetAccessAPI, MemoryQueryAPI, SearchMode
-    from sentrix.application.memory_result import ToolOutcome
+def test_same_agent_turn_uses_scoped_memory_and_delivery_ports(client, engine):
+    """Gallery, benchmark HTTP and a product Agent turn share one scoped engine provider."""
+    from sentrix.application.gallery_contract import GalleryAsset, GalleryHit, GallerySearchResult
+    from sentrix.application.memory_api import (
+        AggregateQuery,
+        AggregateValue,
+        AssetAccessAPI,
+        EvidencePage,
+        EvidenceRead,
+        EvidenceTrace,
+        MemoryAttachment,
+        MemoryObject,
+        MemoryQueryAPI,
+        MemoryReply,
+        PersonProfile,
+        PersonQuery,
+        QueryTrace,
+        SemanticPage,
+        SemanticQuery,
+        SemanticTrace,
+    )
     from sentrix.bootstrap import assistant_wiring
-    from sentrix.domain.assistant.models import Attachment
 
     scope = "engine-contract"
     model = ScriptedChatModel(
@@ -742,26 +758,163 @@ def test_same_agent_turn_uses_scoped_memory_and_delivery_ports(client, monkeypat
         asset_id = "replacement-photo"
         queries = Mock(spec_set=MemoryQueryAPI)
         queries.has_source_text.return_value = False
-        obj = {
+        gallery_asset = GalleryAsset(
+            id=asset_id,
+            file_name="red.jpg",
+            media_type="image",
+            mime_type="image/jpeg",
+            size_bytes=123,
+            status="ready",
+            captured_at=None,
+            gps=None,
+        )
+        queries.search_assets.return_value = GallerySearchResult(
+            query="red.jpg", items=(GalleryHit(asset=gallery_asset, score=1.0),), backend="remote"
+        )
+        obj: MemoryObject = {
             "handle": "photo_1",
+            "ref_token": "rs_remote:photo_1",
+            "delivery_ref": "rs_remote:photo_1",
+            "object_kind": "asset",
+            "score": 1.0,
+            "channels": {},
+            "matched_fields": [],
             "object_id": asset_id,
             "source_kind": "image_asset",
             "content": {"file_name": "red.jpg"},
         }
-        queries.search.return_value = ToolOutcome(
-            observation={"result_set_id": "rs_remote", "asset_ids": [asset_id], "total": 1},
-            model_visible={"result_set_id": "rs_remote", "objects": [obj]},
+        semantic: MemoryReply[SemanticPage, SemanticTrace] = MemoryReply(
+            trace={
+                "memory_api_version": "1.0",
+                "memory_operation": "Search/semantic",
+                "result_set_id": "rs_remote",
+                "asset_ids": [asset_id],
+                "event_ids": [],
+                "candidate_count": 1,
+                "returned": 1,
+                "coverage": {},
+            },
+            data={
+                "result_set_id": "rs_remote",
+                "objects": [obj],
+                "has_more": False,
+                "continuation": "",
+                "channels": [
+                    {
+                        "channel": "visual",
+                        "status": "ok",
+                        "candidate_count": 1,
+                        "backend": "remote",
+                        "reason": "",
+                    }
+                ],
+                "coverage": {},
+            },
         )
+        entity: MemoryReply[PersonProfile, QueryTrace] = MemoryReply(
+            data={"person": "Alex", "aliases": ["Alex"]},
+            trace={"memory_api_version": "1.0", "memory_operation": "Search/entity"},
+        )
+        aggregate: MemoryReply[AggregateValue, QueryTrace] = MemoryReply(
+            data={
+                "status": "ok",
+                "fact_type": "count",
+                "subject": "asset",
+                "value": 1,
+                "total": 1,
+                "unit": "张",
+                "rows": [],
+                "filters_applied": {},
+                "samples": [],
+                "coverage": {},
+            },
+            trace={"memory_api_version": "1.0", "memory_operation": "Search/aggregate"},
+        )
+        queries.search.side_effect = lambda request, **kwargs: {
+            SemanticQuery: semantic,
+            PersonQuery: entity,
+            AggregateQuery: aggregate,
+        }[type(request)]
+        evidence: MemoryReply[EvidencePage, EvidenceTrace] = MemoryReply(
+            data={
+                "content": {"file_name": "red.jpg"},
+                "continuation": {},
+                "deliverable_refs": [
+                    {
+                        "object_id": asset_id,
+                        "object_kind": "asset",
+                        "delivery_ref": "rs_remote:photo_1",
+                        "token": "rs_remote:photo_1",
+                    }
+                ],
+            },
+            trace={
+                "memory_api_version": "1.0",
+                "memory_operation": "GetEvidence",
+                "ref": {"object_id": asset_id, "object_kind": "asset", "scope_id": scope},
+                "returned_asset_ids": [asset_id],
+            },
+        )
+        queries.get_evidence.return_value = evidence
         access = Mock(spec_set=AssetAccessAPI)
-        access.deliver.return_value = ToolOutcome(
-            observation={"result_set_id": "rs_remote", "delivered": 1, "rejected": []},
-            model_visible={"delivered": 1, "rejected": []},
-            attachments=(Attachment(handle="photo_1", asset_id=asset_id, file_name="red.jpg"),),
+        access.deliver.return_value = MemoryReply(
+            trace={"result_set_id": "rs_remote", "delivered": 1, "rejected": []},
+            data={"delivered": 1, "rejected": []},
+            attachments=(MemoryAttachment(handle="photo_1", asset_id=asset_id, file_name="red.jpg"),),
         )
         access.cite_sources.return_value = access.cite_objects.return_value = ()
         assert client.app.state.container.asset_repository.get(asset_id) is None
 
-    monkeypatch.setattr(assistant_wiring, "build_memory_engine", lambda _container: (queries, access))
+    client.app.state.container = dataclasses.replace(
+        client.app.state.container, memory_engine_factory=lambda: (queries, access)
+    )
+    gallery = client.get("/api/v1/search", params={"q": "red.jpg", "scope_id": scope})
+    assert gallery.status_code == 200, gallery.text
+    gallery_request = queries.search_assets.call_args.args[0]
+    assert (gallery_request.query, gallery_request.scope_id) == ("red.jpg", scope)
+    if engine == "replacement":
+        assert [item["asset"]["id"] for item in gallery.json()["items"]] == [asset_id]
+
+    benchmark = client.post(
+        "/api/v1/memory/search",
+        json={
+            "scope_id": scope,
+            "mode": "semantic",
+            "arguments": {"query": "red.jpg", "granularity": "asset"},
+        },
+    )
+    assert benchmark.status_code == 200, benchmark.text
+    assert benchmark.json()["ok"], benchmark.text
+    search_call = queries.search.call_args
+    assert isinstance(search_call.args[0], SemanticQuery)
+    assert (search_call.args[0].request.query, search_call.kwargs["scope_id"]) == ("red.jpg", scope)
+    if engine == "replacement":
+        wire = benchmark.json()
+        assert wire["result"] == semantic.data
+        assert wire["trace"] == semantic.trace
+        for mode, args, expected, request_type in (
+            ("entity", {"person": "Alex"}, entity, PersonQuery),
+            ("aggregate", {"operation": "count", "subject": "asset"}, aggregate, AggregateQuery),
+        ):
+            reply = client.post(
+                "/api/v1/memory/search", json={"scope_id": scope, "mode": mode, "arguments": args}
+            )
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["result"] == expected.data
+            assert reply.json()["trace"] == expected.trace
+            assert isinstance(queries.search.call_args.args[0], request_type)
+            assert queries.search.call_args.kwargs["scope_id"] == scope
+        receipt = wire["result"]["objects"][0]["ref_token"]
+        read = client.post(
+            "/api/v1/memory/evidence", json={"scope_id": scope, "arguments": {"ref_token": receipt}}
+        )
+        assert read.status_code == 200, read.text
+        assert read.json()["result"] == evidence.data
+        assert read.json()["trace"] == evidence.trace
+        read_call = queries.get_evidence.call_args
+        assert read_call.args == (EvidenceRead({"ref_token": receipt}, "published"),)
+        assert read_call.kwargs["scope_id"] == scope
+
     conversation = make_conversation(client, scope_id=scope)
     accepted = client.post(
         f"/api/v1/assistant/conversations/{conversation['id']}/turns",
@@ -772,9 +925,9 @@ def test_same_agent_turn_uses_scoped_memory_and_delivery_ports(client, monkeypat
     assert terminal["status"] == "complete", terminal
     assert [item["asset_id"] for item in terminal["result"]["attachments"]] == [asset_id]
     assert any(
-        call.args[0] == SearchMode.SEMANTIC
+        isinstance(call.args[0], SemanticQuery)
         and call.kwargs["scope_id"] == scope
-        and call.args[1].get("query") == "红色"
+        and call.args[0].request.query == "红色"
         for call in queries.search.call_args_list
     )
     access.deliver.assert_called_once()

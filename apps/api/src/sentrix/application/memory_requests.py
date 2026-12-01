@@ -8,20 +8,19 @@ from typing import cast
 
 from sentrix.application.memory_api import (
     AggregateQuery,
-    AggregateValue,
     EvidenceInput,
-    EvidencePage,
     EvidenceRead,
+    EvidenceReply,
     InspectInput,
     MemoryQueryAPI,
-    MemoryReply,
-    PersonProfile,
     PersonQuery,
     RejectedQuery,
     SearchMode,
     SearchQuery,
-    SemanticPage,
+    SearchReply,
     SemanticQuery,
+    SourceTextRead,
+    SourceTextReply,
 )
 from sentrix.domain.retrieval.fact_query import FactRejection, parse_fact_arguments
 from sentrix.domain.retrieval.memory_search import (
@@ -213,7 +212,7 @@ def run_search(
     now: datetime,
     targets: Sequence[str] = (),
     include_portrait: bool = False,
-) -> MemoryReply[SemanticPage | PersonProfile | AggregateValue]:
+) -> SearchReply:
     request: SearchQuery
     if mode == SearchMode.SEMANTIC:
         try:
@@ -292,10 +291,10 @@ def run_evidence(
     scope_id: str,
     published: bool = False,
     source_text: bool = False,
-) -> MemoryReply[EvidencePage]:
+) -> EvidenceReply | SourceTextReply:
     if source_text:
         selection = {k: arguments[k] for k in ("result_set_id", "asset_handle", "offset") if k in arguments}
-        request = EvidenceRead(cast(EvidenceInput, selection), "source_text")
+        return memory.get_evidence(SourceTextRead(cast(EvidenceInput, selection)), scope_id=scope_id)
     else:
         selection = _reference(arguments, published=published)
         selection.update(
