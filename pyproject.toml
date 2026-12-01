@@ -140,6 +140,38 @@ allow_indirect_imports = true
 source_modules = ["sentrix.api"]
 forbidden_modules = ["sqlite3", "PIL", "sentrix.infrastructure"]
 
+# Product gallery HTTP is an adapter for the replaceable query port. Its FastAPI
+# dependency may assemble a native engine; the route itself cannot reach below that boundary.
+[[tool.importlinter.contracts]]
+name = "gallery-search-query-boundary"
+id = "gallery-search-query-boundary"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = ["sentrix.api.routes.search"]
+forbidden_modules = [
+    "sentrix.application.memory_engine",
+    "sentrix.application.retrieval",
+    "sentrix.application.identity",
+    "sentrix.domain",
+    "sentrix.infrastructure",
+    "sentrix.bootstrap",
+]
+
+# Check transitive imports too: moving a tool record behind another public module
+# would still make Agent code a dependency for external memory engine implementers.
+[[tool.importlinter.contracts]]
+name = "memory-contract-agent-independence"
+id = "memory-contract-agent-independence"
+type = "forbidden"
+source_modules = [
+    "sentrix.application.memory_api",
+    "sentrix.application.gallery_contract",
+]
+forbidden_modules = [
+    "sentrix.domain.assistant",
+    "sentrix.application.assistant",
+]
+
 # infrastructure 与 bootstrap 原先不在任何契约里，等于两层无人约束。
 # infrastructure 只实现 domain 的 port，不许反向依赖上层。
 [[tool.importlinter.contracts]]

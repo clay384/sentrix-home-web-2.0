@@ -1,3 +1,4 @@
+import ast
 import subprocess
 from pathlib import Path
 
@@ -9,7 +10,8 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # 加契约要同步改这里——5 → 8（S9a）→ 11（S9b-1 补 photobench-application-purity /
 # photobench-api-transport-only / photobench-layers：S9a 时 application 与 api 两层
 # 还不存在，`forbidden` 契约引用不存在的源模块会加载失败）。
-CONTRACT_COUNT = 11
+# 图库 HTTP 路由和公共记忆契约新增两条跨团队边界。
+CONTRACT_COUNT = 13
 
 
 def test_layering_contracts_all_hold():
@@ -55,3 +57,25 @@ def test_domain_does_not_import_infrastructure():
     ]
 
     assert offenders == []
+
+
+def test_gallery_handler_only_injects_the_public_query_port():
+    """Import-linter allows api.deps; a direct get_container injection would bypass the port."""
+    route = REPO_ROOT / "apps/api/src/sentrix/api/routes/search.py"
+    tree = ast.parse(route.read_text(encoding="utf-8"))
+    dependencies = {
+        item.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "sentrix.api.deps"
+        for item in node.names
+    }
+    assert dependencies == {"get_memory_query"}
+    handler = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "search_assets"
+    )
+    injected = [
+        ast.unparse(call.args[0]) if call.args else ""
+        for call in ast.walk(handler)
+        if isinstance(call, ast.Call) and ast.unparse(call.func).split(".")[-1] == "Depends"
+    ]
+    assert injected == ["get_memory_query"]
