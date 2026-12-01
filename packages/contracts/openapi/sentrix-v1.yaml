@@ -2000,7 +2000,17 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SearchBody'
+              oneOf:
+              - $ref: '#/components/schemas/SemanticSearchBody'
+              - $ref: '#/components/schemas/EntitySearchBody'
+              - $ref: '#/components/schemas/AggregateSearchBody'
+              title: Body
+              discriminator:
+                propertyName: mode
+                mapping:
+                  semantic: '#/components/schemas/SemanticSearchBody'
+                  entity: '#/components/schemas/EntitySearchBody'
+                  aggregate: '#/components/schemas/AggregateSearchBody'
         required: true
       responses:
         '200':
@@ -2008,19 +2018,24 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MemoryQueryResult'
+                anyOf:
+                - $ref: '#/components/schemas/SuccessfulQuery_SemanticData_SemanticTrace_'
+                - $ref: '#/components/schemas/SuccessfulQuery_EntityData_EntityTrace_'
+                - $ref: '#/components/schemas/SuccessfulQuery_AggregateData_AggregateTrace_'
+                - $ref: '#/components/schemas/FailedQuery'
+                title: Response Search Api V1 Memory Search Post
         '409':
           description: Query embedding conflicts with the scope binding.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MemoryQueryResult'
+                $ref: '#/components/schemas/FailedQuery'
         '503':
           description: A required retrieval component is unavailable.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MemoryQueryResult'
+                $ref: '#/components/schemas/FailedQuery'
         '422':
           description: Validation Error
           content:
@@ -2045,7 +2060,10 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MemoryQueryResult'
+                anyOf:
+                - $ref: '#/components/schemas/SuccessfulQuery_EvidenceData_EvidenceTrace_'
+                - $ref: '#/components/schemas/FailedQuery'
+                title: Response Get Evidence Api V1 Memory Evidence Post
         '404':
           description: Unknown or cross-scope evidence reference.
           content:
@@ -4327,6 +4345,127 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
 components:
   schemas:
+    AggregateArguments:
+      properties:
+        operation:
+          $ref: '#/components/schemas/FactOperation'
+        subject:
+          $ref: '#/components/schemas/FactSubject'
+        filters:
+          anyOf:
+          - $ref: '#/components/schemas/FactFilters'
+          - type: 'null'
+        group_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Group By
+      additionalProperties: true
+      type: object
+      required:
+      - operation
+      - subject
+      title: AggregateArguments
+    AggregateData:
+      properties:
+        status:
+          type: string
+          const: ok
+          title: Status
+        fact_type:
+          type: string
+          title: Fact Type
+        subject:
+          type: string
+          title: Subject
+        value:
+          anyOf:
+          - type: integer
+          - type: boolean
+          - type: string
+          - items:
+              $ref: '#/components/schemas/FactGroup'
+            type: array
+          - type: 'null'
+          title: Value
+        total:
+          type: integer
+          title: Total
+        unit:
+          type: string
+          title: Unit
+        rows:
+          items:
+            $ref: '#/components/schemas/FactGroup'
+          type: array
+          title: Rows
+        filters_applied:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          type: object
+          title: Filters Applied
+        samples:
+          items:
+            additionalProperties:
+              $ref: '#/components/schemas/JsonValue'
+            type: object
+          type: array
+          title: Samples
+        coverage:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          type: object
+          title: Coverage
+      additionalProperties: true
+      type: object
+      required:
+      - status
+      - fact_type
+      - subject
+      - value
+      - total
+      - unit
+      - rows
+      - filters_applied
+      - samples
+      - coverage
+      title: AggregateData
+    AggregateSearchBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Scope Id
+        arguments:
+          $ref: '#/components/schemas/AggregateArguments'
+          title: Arguments
+        mode:
+          type: string
+          const: aggregate
+          title: Mode
+      type: object
+      required:
+      - scope_id
+      - arguments
+      - mode
+      title: AggregateSearchBody
+    AggregateTrace:
+      properties:
+        memory_api_version:
+          type: string
+          const: '1.0'
+          title: Memory Api Version
+        memory_operation:
+          type: string
+          const: Search/aggregate
+          title: Memory Operation
+      additionalProperties: true
+      type: object
+      required:
+      - memory_api_version
+      - memory_operation
+      title: AggregateTrace
     AssetImportBatchResponse:
       properties:
         scope_id:
@@ -5183,6 +5322,13 @@ components:
         与 1.0 的一处刻意差异：**不再把整条 ``public_progress`` 又塞一遍**。1.0 的 ``complete``
 
         帧把已经逐条发过的进度事件完整重发（``app.py:2989``），是纯粹的带宽浪费。'
+    ConditionScope:
+      type: string
+      enum:
+      - same_asset
+      - event_members
+      - same_segment
+      title: ConditionScope
     ConfiguredMemoryEmbedding:
       properties:
         model:
@@ -5516,6 +5662,28 @@ components:
       - deleted
       - warnings
       title: DeleteAssetResponse
+    DeliveryReference:
+      properties:
+        object_id:
+          type: string
+          title: Object Id
+        token:
+          type: string
+          title: Token
+        delivery_ref:
+          type: string
+          title: Delivery Ref
+        object_kind:
+          type: string
+          title: Object Kind
+      additionalProperties: true
+      type: object
+      required:
+      - object_id
+      - token
+      - delivery_ref
+      - object_kind
+      title: DeliveryReference
     DiagnosticsResponse:
       properties:
         status:
@@ -5584,6 +5752,53 @@ components:
       - message
       - detail
       title: DomainErrorResponse
+    EntityArguments:
+      properties:
+        person:
+          type: string
+          title: Person
+      additionalProperties: true
+      type: object
+      required:
+      - person
+      title: EntityArguments
+    EntityData:
+      properties:
+        person:
+          type: string
+          title: Person
+        found:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Found
+          description: v1 missing profiles explicitly return false.
+        membership:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Membership
+        aliases:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Aliases
+        relationships:
+          anyOf:
+          - items:
+              additionalProperties:
+                type: string
+              type: object
+            type: array
+          - type: 'null'
+          title: Relationships
+      additionalProperties: true
+      type: object
+      required:
+      - person
+      title: EntityData
     EntityDetailAppearance:
       properties:
         id:
@@ -6366,6 +6581,26 @@ components:
         把它们写成必填字段，这两种请求就变成 422——同一个产品行为换了一个码。
 
         与 ``ConfirmClusterRequest`` / ``BatchConfirmItem`` 是同一条理由。'
+    EntitySearchBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Scope Id
+        arguments:
+          $ref: '#/components/schemas/EntityArguments'
+          title: Arguments
+        mode:
+          type: string
+          const: entity
+          title: Mode
+      type: object
+      required:
+      - scope_id
+      - arguments
+      - mode
+      title: EntitySearchBody
     EntitySummaryPayload:
       properties:
         id:
@@ -6517,6 +6752,22 @@ components:
         ``relationship_count`` 是 ``relationships`` 上两条计数（subject 侧 + object 侧）
 
         之和，所以**一条关系给两端各记 1**——1.0 ``db.py:4087-4098`` 就是这个算法。'
+    EntityTrace:
+      properties:
+        memory_api_version:
+          type: string
+          const: '1.0'
+          title: Memory Api Version
+        memory_operation:
+          type: string
+          const: Search/entity
+          title: Memory Operation
+      additionalProperties: true
+      type: object
+      required:
+      - memory_api_version
+      - memory_operation
+      title: EntityTrace
     EventSearchHit:
       properties:
         event_id:
@@ -6602,6 +6853,112 @@ components:
       - query
       - scope_id
       title: EventSearchResponse
+    EvidenceArguments:
+      properties:
+        ref_token:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ref Token
+        handle:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Handle
+        ref:
+          anyOf:
+          - $ref: '#/components/schemas/ObjectReference'
+          - type: string
+          - type: 'null'
+          title: Ref
+        object_ref:
+          anyOf:
+          - $ref: '#/components/schemas/ObjectReference'
+          - type: string
+          - type: 'null'
+          title: Object Ref
+        relation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Relation
+        fields:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Fields
+        limit:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Limit
+        continuation:
+          anyOf:
+          - type: string
+          - additionalProperties:
+              $ref: '#/components/schemas/JsonValue'
+            type: object
+          - type: 'null'
+          title: Continuation
+      additionalProperties: true
+      type: object
+      title: EvidenceArguments
+    EvidenceData:
+      properties:
+        content:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          type: object
+          title: Content
+        continuation:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          type: object
+          title: Continuation
+        deliverable_refs:
+          items:
+            $ref: '#/components/schemas/DeliveryReference'
+          type: array
+          title: Deliverable Refs
+      additionalProperties: true
+      type: object
+      required:
+      - content
+      - continuation
+      - deliverable_refs
+      title: EvidenceData
+    EvidenceTrace:
+      properties:
+        memory_api_version:
+          type: string
+          const: '1.0'
+          title: Memory Api Version
+        memory_operation:
+          type: string
+          const: GetEvidence
+          title: Memory Operation
+        ref:
+          $ref: '#/components/schemas/ObjectReference'
+        returned_asset_ids:
+          items:
+            type: string
+          type: array
+          title: Returned Asset Ids
+        source_read:
+          anyOf:
+          - $ref: '#/components/schemas/SourceRead'
+          - type: 'null'
+      additionalProperties: true
+      type: object
+      required:
+      - memory_api_version
+      - memory_operation
+      - ref
+      - returned_asset_ids
+      title: EvidenceTrace
     ExportFilePayload:
       properties:
         name:
@@ -6758,6 +7115,45 @@ components:
       - crop_url
       title: FaceCropRef
       description: 簇里的一张样本脸。``crop_url`` 直接可打开，前端不再拼路径。
+    FactFilters:
+      properties:
+        time:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Time
+        media:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Media
+        place:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Place
+        person:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Person
+      additionalProperties: true
+      type: object
+      title: FactFilters
+    FactGroup:
+      properties:
+        group:
+          type: string
+          title: Group
+        count:
+          type: integer
+          title: Count
+      additionalProperties: true
+      type: object
+      required:
+      - group
+      - count
+      title: FactGroup
     FactListResponse:
       properties:
         facts:
@@ -6769,6 +7165,15 @@ components:
       required:
       - facts
       title: FactListResponse
+    FactOperation:
+      type: string
+      enum:
+      - count
+      - exists
+      - first
+      - last
+      - group
+      title: FactOperation
     FactPayload:
       properties:
         id:
@@ -6817,6 +7222,65 @@ components:
       - evidence_ids
       - revision
       title: FactPayload
+    FactSubject:
+      type: string
+      enum:
+      - asset
+      - person_appearance
+      - processing
+      title: FactSubject
+    FailedQuery:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        ok:
+          type: boolean
+          const: false
+          title: Ok
+        result:
+          $ref: '#/components/schemas/FailedQueryData'
+        trace:
+          $ref: '#/components/schemas/QueryTrace'
+        error:
+          type: string
+          minLength: 1
+          title: Error
+          description: Stable failure code, separate from display messages.
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+      title: FailedQuery
+    FailedQueryData:
+      properties:
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        message:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Message
+        status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status
+        reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reason
+      additionalProperties: true
+      type: object
+      title: FailedQueryData
     FamilyAnalysisRunPayload:
       properties:
         id:
@@ -7820,6 +8284,7 @@ components:
         调用方而不是只落日志：这一趟会走几十次模型调用、让本来就长的导入请求再长一截，
 
         **"到底跑了没有、跑了多少"必须能从响应里看见**——否则它就是一个没人能观测的副作用。'
+    JsonValue: {}
     KeyframeAssetPayload:
       properties:
         id:
@@ -7961,6 +8426,93 @@ components:
       type: object
       title: LibraryProgressView
       description: 第一段：逐个文件建库。
+    MatchMode:
+      type: string
+      enum:
+      - semantic
+      - exact
+      title: MatchMode
+    MatchingChannel:
+      properties:
+        channel:
+          type: string
+          title: Channel
+        status:
+          type: string
+          title: Status
+        candidate_count:
+          type: integer
+          title: Candidate Count
+        backend:
+          type: string
+          title: Backend
+        reason:
+          type: string
+          title: Reason
+      additionalProperties: true
+      type: object
+      required:
+      - channel
+      - status
+      - candidate_count
+      - backend
+      - reason
+      title: MatchingChannel
+    MatchingObject:
+      properties:
+        handle:
+          type: string
+          title: Handle
+        ref_token:
+          type: string
+          title: Ref Token
+        delivery_ref:
+          type: string
+          title: Delivery Ref
+        object_kind:
+          type: string
+          enum:
+          - asset
+          - event
+          title: Object Kind
+        object_id:
+          type: string
+          title: Object Id
+        source_kind:
+          type: string
+          title: Source Kind
+        score:
+          type: number
+          title: Score
+        channels:
+          additionalProperties:
+            type: integer
+          type: object
+          title: Channels
+        matched_fields:
+          items:
+            type: string
+          type: array
+          title: Matched Fields
+        content:
+          additionalProperties:
+            $ref: '#/components/schemas/JsonValue'
+          type: object
+          title: Content
+      additionalProperties: true
+      type: object
+      required:
+      - handle
+      - ref_token
+      - delivery_ref
+      - object_kind
+      - object_id
+      - source_kind
+      - score
+      - channels
+      - matched_fields
+      - content
+      title: MatchingObject
     MediaCleanupRetryResponse:
       properties:
         warnings:
@@ -8743,37 +9295,6 @@ components:
       title: MemoryOperationCapabilities
       description: Additional keys contain the per-stage status of the durable import
         job.
-    MemoryQueryResult:
-      properties:
-        api_version:
-          type: string
-          const: '1.0'
-          title: Api Version
-        ok:
-          type: boolean
-          title: Ok
-        result:
-          additionalProperties: true
-          type: object
-          title: Result
-          description: Fields returned by the selected search mode or evidence read.
-        trace:
-          additionalProperties: true
-          type: object
-          title: Trace
-          description: Scoped evidence, delivery references and execution provenance.
-        error:
-          type: string
-          title: Error
-          description: Machine-readable failure reason; empty on success.
-      type: object
-      required:
-      - api_version
-      - ok
-      - result
-      - trace
-      - error
-      title: MemoryQueryResult
     MemoryReranker:
       properties:
         model:
@@ -9008,6 +9529,59 @@ components:
       - status
       - error
       title: NameSyncStatus
+    ObjectReference:
+      properties:
+        object_id:
+          type: string
+          title: Object Id
+        object_kind:
+          type: string
+          enum:
+          - asset
+          - event
+          title: Object Kind
+        scope_id:
+          type: string
+          title: Scope Id
+        source_kind:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Source Kind
+        root_asset_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Root Asset Id
+        read_fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Read Fingerprint
+        authority_fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authority Fingerprint
+        document_revision:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Document Revision
+        native_locator:
+          anyOf:
+          - additionalProperties:
+              $ref: '#/components/schemas/JsonValue'
+            type: object
+          - type: 'null'
+          title: Native Locator
+      additionalProperties: true
+      type: object
+      required:
+      - object_id
+      - object_kind
+      - scope_id
+      title: ObjectReference
     OccurrenceMatch:
       properties:
         face_instance_id:
@@ -9503,14 +10077,30 @@ components:
           minLength: 1
           title: Scope Id
         arguments:
-          additionalProperties: true
-          type: object
+          $ref: '#/components/schemas/EvidenceArguments'
           title: Arguments
       type: object
       required:
       - scope_id
       - arguments
       title: QueryBody
+      description: Read a persisted result-set token or a versioned reference in its
+        original scope.
+    QueryTrace:
+      properties:
+        memory_api_version:
+          type: string
+          const: '1.0'
+          title: Memory Api Version
+        memory_operation:
+          type: string
+          title: Memory Operation
+      additionalProperties: true
+      type: object
+      required:
+      - memory_api_version
+      - memory_operation
+      title: QueryTrace
     RebuildRequest:
       properties:
         scope_id:
@@ -10132,6 +10722,83 @@ components:
       - entity
       - aliases
       title: RenamePersonResponse
+    RetrievalStagesV2:
+      properties:
+        version:
+          type: integer
+          const: 2
+          title: Version
+        ranking_protocol:
+          type: string
+          title: Ranking Protocol
+        features:
+          items:
+            type: string
+          type: array
+          title: Features
+        description_mode:
+          type: string
+          title: Description Mode
+        channels:
+          additionalProperties:
+            items:
+              type: string
+            type: array
+          type: object
+          title: Channels
+        fused:
+          items:
+            type: string
+          type: array
+          title: Fused
+        text_ranked:
+          items:
+            type: string
+          type: array
+          title: Text Ranked
+        ranked:
+          items:
+            type: string
+          type: array
+          title: Ranked
+        source_aliases:
+          additionalProperties:
+            items:
+              type: string
+            type: array
+          type: object
+          title: Source Aliases
+        reranker_model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reranker Model
+        reranker_fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reranker Fingerprint
+        degraded:
+          type: boolean
+          title: Degraded
+      additionalProperties: true
+      type: object
+      required:
+      - version
+      - ranking_protocol
+      - features
+      - description_mode
+      - channels
+      - fused
+      - text_ranked
+      - ranked
+      - source_aliases
+      - reranker_model
+      - reranker_fingerprint
+      - degraded
+      title: RetrievalStagesV2
+      description: Versioned parent-source ranking audit, emitted only by a V2 trace-enabled
+        search.
     RotationCard:
       properties:
         event_id:
@@ -10232,25 +10899,47 @@ components:
       - scope_id
       title: RunInsightsRequest
       description: 跑一趟画像流水线。
-    SearchBody:
+    SearchCoverage:
       properties:
-        scope_id:
-          type: string
-          maxLength: 64
-          minLength: 1
-          title: Scope Id
-        arguments:
-          additionalProperties: true
-          type: object
-          title: Arguments
-        mode:
-          $ref: '#/components/schemas/SearchMode'
+        execution_complete:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Execution Complete
+        search_partial:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Search Partial
+        scope_exhausted:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Scope Exhausted
+        candidate_pool_exhausted:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Candidate Pool Exhausted
+        no_match:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: No Match
+        ranking_protocol:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ranking Protocol
+      additionalProperties: true
       type: object
-      required:
-      - scope_id
-      - arguments
-      - mode
-      title: SearchBody
+      title: SearchCoverage
+    SearchGranularity:
+      type: string
+      enum:
+      - event
+      - asset
+      title: SearchGranularity
     SearchHit:
       properties:
         asset:
@@ -10295,13 +10984,6 @@ components:
       - raw_scores
       title: SearchHit
       description: 一条命中。``asset`` 是可打开的原图本身——产品硬约束：查询必须返回原图。
-    SearchMode:
-      type: string
-      enum:
-      - semantic
-      - entity
-      - aggregate
-      title: SearchMode
     SearchResponse:
       properties:
         query:
@@ -10381,6 +11063,172 @@ components:
       - photos_without_faces
       title: SeedIdentityResponse
       description: 预置身份的结论。``photos_without_faces`` 单列，是为了让「静默跳过」可见。
+    SemanticArguments:
+      properties:
+        time:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Time
+        time_role:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Time Role
+        time_strict:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Time Strict
+        place:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Place
+        place_strict:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Place Strict
+        scene:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Scene
+        person_ids:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Person Ids
+        person_names:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Person Names
+        media_types:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Media Types
+        fields:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Fields
+        query:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Query
+        queries:
+          anyOf:
+          - items:
+              type: string
+            type: array
+            maxItems: 2
+          - type: 'null'
+          title: Queries
+        granularity:
+          anyOf:
+          - $ref: '#/components/schemas/SearchGranularity'
+          - type: 'null'
+        modalities:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Modalities
+        content_sources:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Content Sources
+        match:
+          anyOf:
+          - $ref: '#/components/schemas/MatchMode'
+          - type: 'null'
+        filters:
+          anyOf:
+          - $ref: '#/components/schemas/SemanticFilters'
+          - type: 'null'
+        condition_scope:
+          anyOf:
+          - $ref: '#/components/schemas/ConditionScope'
+          - type: 'null'
+        limit:
+          anyOf:
+          - type: integer
+            maximum: 100.0
+            minimum: 1.0
+          - type: 'null'
+          title: Limit
+        continuation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Continuation
+        time_range:
+          anyOf:
+          - type: string
+          - items:
+              type: string
+            type: array
+          - additionalProperties:
+              type: string
+            type: object
+          - type: 'null'
+          title: Time Range
+        date_range:
+          anyOf:
+          - type: string
+          - items:
+              type: string
+            type: array
+          - additionalProperties:
+              type: string
+            type: object
+          - type: 'null'
+          title: Date Range
+        start_date:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Start Date
+        end_date:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: End Date
+        start_time:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Start Time
+        end_time:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: End Time
+      additionalProperties: true
+      type: object
+      title: SemanticArguments
     SemanticClaimPayload:
       properties:
         id:
@@ -10491,6 +11339,106 @@ components:
       description: '``semantic_claims`` 一行。``person_id`` **指实体 id 而不是「人」**——1.0 的
 
         列名如此，且它拿非人物实体的 id 查过这张表（``db.py:4622``）。'
+    SemanticData:
+      properties:
+        result_set_id:
+          type: string
+          title: Result Set Id
+        objects:
+          items:
+            $ref: '#/components/schemas/MatchingObject'
+          type: array
+          title: Objects
+        has_more:
+          type: boolean
+          title: Has More
+        continuation:
+          type: string
+          title: Continuation
+        channels:
+          items:
+            $ref: '#/components/schemas/MatchingChannel'
+          type: array
+          title: Channels
+        coverage:
+          $ref: '#/components/schemas/SearchCoverage'
+      additionalProperties: true
+      type: object
+      required:
+      - result_set_id
+      - objects
+      - has_more
+      - continuation
+      - channels
+      - coverage
+      title: SemanticData
+    SemanticFilters:
+      properties:
+        time:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Time
+        time_role:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Time Role
+        time_strict:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Time Strict
+        place:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Place
+        place_strict:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Place Strict
+        scene:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Scene
+        person_ids:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Person Ids
+        person_names:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Person Names
+        media_types:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Media Types
+        fields:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          title: Fields
+      additionalProperties: true
+      type: object
+      title: SemanticFilters
     SemanticProfilePayload:
       properties:
         id:
@@ -10567,6 +11515,73 @@ components:
         换值、保留键名的（``event_memory_json`` 仍是这个名字），**这是一处偏离**：
 
         2.0 的模型层把「解过了」这件事表达在类型与名字上。'
+    SemanticSearchBody:
+      properties:
+        scope_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Scope Id
+        arguments:
+          $ref: '#/components/schemas/SemanticArguments'
+          title: Arguments
+        mode:
+          type: string
+          const: semantic
+          title: Mode
+      type: object
+      required:
+      - scope_id
+      - arguments
+      - mode
+      title: SemanticSearchBody
+    SemanticTrace:
+      properties:
+        memory_api_version:
+          type: string
+          const: '1.0'
+          title: Memory Api Version
+        memory_operation:
+          type: string
+          const: Search/semantic
+          title: Memory Operation
+        result_set_id:
+          type: string
+          title: Result Set Id
+        candidate_count:
+          type: integer
+          title: Candidate Count
+        returned:
+          type: integer
+          title: Returned
+        coverage:
+          $ref: '#/components/schemas/SearchCoverage'
+        asset_ids:
+          items:
+            type: string
+          type: array
+          title: Asset Ids
+        event_ids:
+          items:
+            type: string
+          type: array
+          title: Event Ids
+        retrieval_stages:
+          anyOf:
+          - $ref: '#/components/schemas/RetrievalStagesV2'
+          - type: 'null'
+      additionalProperties: true
+      type: object
+      required:
+      - memory_api_version
+      - memory_operation
+      - result_set_id
+      - candidate_count
+      - returned
+      - coverage
+      - asset_ids
+      - event_ids
+      title: SemanticTrace
     SourceEvidencePayload:
       properties:
         id:
@@ -10598,6 +11613,28 @@ components:
       - source_channel
       - status
       title: SourceEvidencePayload
+    SourceRead:
+      properties:
+        asset_id:
+          type: string
+          title: Asset Id
+        scope_id:
+          type: string
+          title: Scope Id
+        source_version:
+          type: string
+          title: Source Version
+        text:
+          type: string
+          title: Text
+      additionalProperties: true
+      type: object
+      required:
+      - asset_id
+      - scope_id
+      - source_version
+      - text
+      title: SourceRead
     SourceVideoPayload:
       properties:
         id:
@@ -10749,6 +11786,110 @@ components:
       - conversation_id
       - status
       title: StartTurnResponse
+    SuccessfulQuery_AggregateData_AggregateTrace_:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        ok:
+          type: boolean
+          const: true
+          title: Ok
+        result:
+          $ref: '#/components/schemas/AggregateData'
+        trace:
+          $ref: '#/components/schemas/AggregateTrace'
+        error:
+          type: string
+          const: ''
+          title: Error
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+      title: SuccessfulQuery[AggregateData, AggregateTrace]
+    SuccessfulQuery_EntityData_EntityTrace_:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        ok:
+          type: boolean
+          const: true
+          title: Ok
+        result:
+          $ref: '#/components/schemas/EntityData'
+        trace:
+          $ref: '#/components/schemas/EntityTrace'
+        error:
+          type: string
+          const: ''
+          title: Error
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+      title: SuccessfulQuery[EntityData, EntityTrace]
+    SuccessfulQuery_EvidenceData_EvidenceTrace_:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        ok:
+          type: boolean
+          const: true
+          title: Ok
+        result:
+          $ref: '#/components/schemas/EvidenceData'
+        trace:
+          $ref: '#/components/schemas/EvidenceTrace'
+        error:
+          type: string
+          const: ''
+          title: Error
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+      title: SuccessfulQuery[EvidenceData, EvidenceTrace]
+    SuccessfulQuery_SemanticData_SemanticTrace_:
+      properties:
+        api_version:
+          type: string
+          const: '1.0'
+          title: Api Version
+        ok:
+          type: boolean
+          const: true
+          title: Ok
+        result:
+          $ref: '#/components/schemas/SemanticData'
+        trace:
+          $ref: '#/components/schemas/SemanticTrace'
+        error:
+          type: string
+          const: ''
+          title: Error
+      type: object
+      required:
+      - api_version
+      - ok
+      - result
+      - trace
+      - error
+      title: SuccessfulQuery[SemanticData, SemanticTrace]
     TimelineCalendarResponse:
       properties:
         scope_id:
