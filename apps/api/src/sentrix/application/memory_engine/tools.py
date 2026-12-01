@@ -32,6 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
+from sentrix.application.memory_api import AggregateQuery
 from sentrix.application.memory_engine.query_memory_facts import QueryMemoryFacts
 from sentrix.application.memory_engine.tool_reads import MemoryReadTools
 from sentrix.application.memory_result import ToolOutcome, failure
@@ -291,10 +292,10 @@ class AssistantToolbox:
         if name == "read_source_text":
             # 历史结果集/文本来源的读取适配：不进入模型工具表，仅供旧 run 与内部调用。
             # 未来文本模态接入时会合并进 read_memory 的 source 投影。
-            return self._read_source_text(arguments, scope_id=scope_id)
+            return self.read_source_text(arguments, scope_id=scope_id)
         if name == "get_person_profile":
-            return self._person(
-                arguments,
+            return self.person_profile(
+                str(arguments.get("person") or "").strip(),
                 scope_id=scope_id,
                 include_portrait=any(
                     item.evidence_type is EvidenceType.PERSON_PROFILE
@@ -322,6 +323,26 @@ class AssistantToolbox:
             conversation_id="tool_loop",
             now=now,
         )
+        raw_filters = arguments.get("filters")
+        requested = (
+            {
+                str(key): str(value)
+                for key, value in raw_filters.items()
+                if key in {"time", "media", "place", "person"} and str(value or "").strip()
+            }
+            if isinstance(raw_filters, Mapping)
+            else {}
+        )
+        return self._fact_result(answer, requested)
+
+    def aggregate(self, request: AggregateQuery, *, scope_id: str, now: datetime) -> ToolOutcome:
+        answer = self._memory_facts.execute_request(
+            request.request, scope_id=scope_id, viewer_id="owner", conversation_id="tool_loop", now=now
+        )
+        return self._fact_result(answer, request.requested_filters)
+
+    @staticmethod
+    def _fact_result(answer, requested: Mapping[str, str]) -> ToolOutcome:
         if isinstance(answer, FactRejection):
             return ToolOutcome(
                 observation={
@@ -333,16 +354,6 @@ class AssistantToolbox:
                 model_visible={"status": answer.status, "reason": answer.reason},
                 failure_reason=answer.reason,
             )
-        raw_filters = arguments.get("filters")
-        requested = (
-            {
-                str(key): str(value)
-                for key, value in raw_filters.items()
-                if key in {"time", "media", "place", "person"} and str(value or "").strip()
-            }
-            if isinstance(raw_filters, Mapping)
-            else {}
-        )
         applied = dict(answer.filters_applied)
         not_applied = sorted(key for key in requested if key not in applied)
         value_type = fact_value_type(answer.fact_type)
@@ -392,7 +403,21 @@ class AssistantToolbox:
         静默过滤成 ``[]``，随后被当成合法的「本轮不交付」。这里先归一化，再逐项解析，
         任何未交付的选择都必须带原因出现在结果里。
         """
-        selection = normalize_delivery_selection(handles)
+        return self.deliver_selection(
+            result_set_id,
+            normalize_delivery_selection(handles),
+            scope_id=scope_id,
+            fallback_result_set_ids=fallback_result_set_ids,
+        )
+
+    def deliver_selection(
+        self,
+        result_set_id: str,
+        selection: DeliverySelection,
+        *,
+        scope_id: str,
+        fallback_result_set_ids: Sequence[str] = (),
+    ) -> ToolOutcome:
         if selection.status == "invalid":
             return _selection_failure(
                 "invalid_selection",
@@ -931,7 +956,7 @@ class AssistantToolbox:
             )
         return tuple(items)
 
-    def _read_source_text(self, arguments: Mapping[str, Any], *, scope_id: str) -> ToolOutcome:
+    def read_source_text(self, arguments: Mapping[str, Any], *, scope_id: str) -> ToolOutcome:
         result_set = self._result_sets.get(str(arguments.get("result_set_id") or ""))
         if result_set is None:
             return _failure("unknown_result_set", "请先检索相关文本资料。")
@@ -972,10 +997,7 @@ class AssistantToolbox:
 
     # ---- get_person_profile -------------------------------------------------
 
-    def _person(
-        self, arguments: Mapping[str, Any], *, scope_id: str, include_portrait: bool = False
-    ) -> ToolOutcome:
-        name = str(arguments.get("person") or "").strip()
+    def person_profile(self, name: str, *, scope_id: str, include_portrait: bool = False) -> ToolOutcome:
         if not name:
             return _failure("empty_person", "person 不能为空。")
         try:

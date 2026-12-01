@@ -5,77 +5,83 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import UTC, datetime
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
 
-from sentrix.api.deps import get_container
+from sentrix.api.deps import get_container, get_memory_query
 from sentrix.api.routes.media import deliver_asset
 from sentrix.api.schemas.memory_api import (
+    AggregateResponse,
+    EntityResponse,
+    EvidenceResponse,
+    FailedQuery,
     MemoryAssetSources,
     MemoryCapabilities,
     MemoryHTTPError,
     MemoryOperation,
     MemoryQueryResult,
+    QueryBody,
+    SearchBody,
+    SemanticResponse,
 )
-from sentrix.application.memory_api import MEMORY_API_VERSION, SearchMode
+from sentrix.application.memory_api import MEMORY_API_VERSION, MemoryQueryAPI, MemoryReply, SearchMode
+from sentrix.application.memory_requests import run_evidence, run_search
 from sentrix.bootstrap.container import Container
-from sentrix.bootstrap.memory_wiring import build_memory_engine, build_memory_writer, embedding_profile
+from sentrix.bootstrap.memory_wiring import build_memory_writer, embedding_profile
 
 router = APIRouter(prefix="/memory", tags=["memory api v1"])
 Scope = Query(..., min_length=1, max_length=64)
 
 
-class QueryBody(BaseModel):
-    scope_id: str = Field(min_length=1, max_length=64)
-    arguments: dict[str, Any]
-
-
-class SearchBody(QueryBody):
-    mode: SearchMode
-
-
-def _public(result):
+def _public(outcome: MemoryReply[object]) -> dict[str, object]:
     return {
         "api_version": MEMORY_API_VERSION,
-        "ok": result.ok,
-        "result": result.model_visible,
-        "trace": result.observation,
-        "error": result.failure_reason,
+        "ok": outcome.ok,
+        "result": outcome.data,
+        "trace": outcome.trace,
+        "error": outcome.error,
     }
 
 
 @router.post(
     "/search",
     response_model=MemoryQueryResult,
+    response_model_exclude_unset=True,
     responses={
-        409: {"model": MemoryQueryResult, "description": "Query embedding conflicts with the scope binding."},
-        503: {"model": MemoryQueryResult, "description": "A required retrieval component is unavailable."},
+        409: {"model": FailedQuery, "description": "Query embedding conflicts with the scope binding."},
+        503: {"model": FailedQuery, "description": "A required retrieval component is unavailable."},
     },
 )
-def search(body: SearchBody, container: Container = Depends(get_container)):
-    memory, _ = build_memory_engine(container)
-    result = memory.search(body.mode, body.arguments, scope_id=body.scope_id, now=datetime.now(UTC))
-    if result.failure_reason == "scope_embedding_mismatch":
-        return JSONResponse(status_code=409, content=_public(result))
-    if result.failure_reason == "retrieval_unavailable":
-        return JSONResponse(status_code=503, content=_public(result))
-    return _public(result)
+def search(body: SearchBody, memory: MemoryQueryAPI = Depends(get_memory_query)):
+    mode = SearchMode(body.mode)
+    outcome = run_search(memory, mode, body.wire_arguments(), scope_id=body.scope_id, now=datetime.now(UTC))
+    if not outcome.ok:
+        failure = FailedQuery.model_validate(_public(outcome))
+        status = {"scope_embedding_mismatch": 409, "retrieval_unavailable": 503}.get(outcome.error)
+        if status is not None:
+            return JSONResponse(status_code=status, content=failure.model_dump(mode="json", exclude_unset=True))
+        return failure
+    model = {
+        SearchMode.SEMANTIC: SemanticResponse,
+        SearchMode.ENTITY: EntityResponse,
+        SearchMode.AGGREGATE: AggregateResponse,
+    }[mode]
+    return model.model_validate(_public(outcome))
 
 
 @router.post(
     "/evidence",
-    response_model=MemoryQueryResult,
+    response_model=EvidenceResponse | FailedQuery,
+    response_model_exclude_unset=True,
     responses={404: {"model": MemoryHTTPError, "description": "Unknown or cross-scope evidence reference."}},
 )
-def get_evidence(body: QueryBody, container: Container = Depends(get_container)):
-    memory, _ = build_memory_engine(container)
-    result = memory.get_evidence(body.arguments, scope_id=body.scope_id, published=True)
-    if result.failure_reason == "unknown_reference":
+def get_evidence(body: QueryBody, memory: MemoryQueryAPI = Depends(get_memory_query)):
+    outcome = run_evidence(memory, body.wire_arguments(), scope_id=body.scope_id, published=True)
+    if outcome.error == "unknown_reference":
         raise HTTPException(404, "evidence not found")
-    return _public(result)
+    model = EvidenceResponse if outcome.ok else FailedQuery
+    return model.model_validate(_public(outcome))
 
 
 @router.get("/capabilities", response_model=MemoryCapabilities)

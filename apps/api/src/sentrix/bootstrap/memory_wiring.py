@@ -6,8 +6,10 @@ import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from sentrix.application.identity.person_directory import assets_for_names
 from sentrix.application.memories.search_events import SearchEventDocuments
 from sentrix.application.memory_api import AssetAccessAPI, MemoryBuildAPI, MemoryQueryAPI
+from sentrix.application.memory_engine.gallery import NativeGallerySearch
 from sentrix.application.memory_engine.operations import NativeMemoryBuilds
 from sentrix.application.memory_engine.query import NativeAssetAccess, NativeMemoryQuery
 from sentrix.application.memory_engine.query_memory_facts import QueryMemoryFacts
@@ -31,7 +33,9 @@ if TYPE_CHECKING:
     from sentrix.bootstrap.container import Container
 
 
-def build_retrieve_evidence(container: Container, *, rerank: bool = True) -> RetrieveEvidence:
+def build_retrieve_evidence(
+    container: Container, *, conditions: EvaluateConditions, rerank: bool = True
+) -> RetrieveEvidence:
     return RetrieveEvidence(
         visual=RetrieveVisual(
             embedder=container.visual_embedder,
@@ -47,13 +51,7 @@ def build_retrieve_evidence(container: Container, *, rerank: bool = True) -> Ret
             aliases=container.place_aliases,
             recognize_place=lambda asset_id: _has_gps(container, asset_id),
         ),
-        conditions=EvaluateConditions(
-            assets=container.asset_repository,
-            observations=container.observation_repository,
-            places=container.asset_place_repository,
-            aliases=container.place_aliases,
-            confirmed_people=_confirmed_people(container),
-        ),
+        conditions=conditions,
         graph=RetrieveGraph(graph=container.memory_graph),
         # 普通 search 不再调用视觉模型复核相关性；显式查看只走 inspect_asset。
         utility=None,
@@ -104,8 +102,29 @@ def build_memory_writer(container: Container) -> MemoryBuildAPI:
 
 
 def build_memory_engine(container: Container) -> tuple[MemoryQueryAPI, AssetAccessAPI]:
-    # S2 reranks the deduplicated source pool once after all native channels have voted.
-    retrieval = build_retrieve_evidence(container, rerank=container.settings.embedding_scheme != "wemm9b")
+    if container.memory_engine_factory is not None:
+        return container.memory_engine_factory()
+    conditions = EvaluateConditions(
+        assets=container.asset_repository,
+        observations=container.observation_repository,
+        places=container.asset_place_repository,
+        aliases=container.place_aliases,
+        confirmed_people=_confirmed_people(container),
+    )
+    gallery_retrieval = build_retrieve_evidence(container, conditions=conditions)
+    gallery = NativeGallerySearch(
+        retrieve=gallery_retrieval,
+        assets=container.asset_repository,
+        faces=container.face_repository,
+        resolve_names=lambda names, scope: assets_for_names(container.person_directory, names, scope),
+        conditions=conditions,
+    )
+    # In the S2 profile the agent ranks once after parent-source fusion.
+    retrieval = (
+        build_retrieve_evidence(container, conditions=conditions, rerank=False)
+        if container.settings.embedding_scheme == "wemm9b"
+        else gallery_retrieval
+    )
     views = container.read_memory_views
     video_search = SearchVideoMemories(
         source_search=container.memory_source_search,
@@ -176,8 +195,12 @@ def build_memory_engine(container: Container) -> tuple[MemoryQueryAPI, AssetAcce
         source_ids=container.import_jobs.source_ids,
     )
     return NativeMemoryQuery(
-        toolbox, reads, container.observation_repository.has_source_text, scope_embedding_guard(container)
-    ), NativeAssetAccess(toolbox)
+        toolbox,
+        reads,
+        container.observation_repository.has_source_text,
+        scope_embedding_guard(container),
+        gallery,
+    ), NativeAssetAccess(toolbox, reads)
 
 
 def _confirmed_people(container: Container) -> Callable[[str | None], frozenset[str]]:

@@ -1,19 +1,43 @@
-"""Native Memory API implementation. Each Agent turn owns one reference ledger."""
+"""Native implementation of the scoped, provider-neutral memory business contracts."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from datetime import UTC, datetime
-from typing import Any
+from dataclasses import asdict
+from datetime import datetime
+from typing import Protocol
 
-from sentrix.application.memory_api import MEMORY_API_VERSION, SearchMode
+from sentrix.application.gallery_contract import GallerySearchRequest, GallerySearchResult
+from sentrix.application.memory_api import (
+    MEMORY_API_VERSION,
+    AggregateValue,
+    DeliveryResult,
+    EvidenceCitation,
+    EvidencePage,
+    EvidenceRead,
+    EvidenceReadReceipt,
+    InspectInput,
+    Inspection,
+    MemoryAttachment,
+    MemoryReply,
+    PersonProfile,
+    PersonQuery,
+    RejectedQuery,
+    SearchMode,
+    SearchQuery,
+    SemanticPage,
+    SemanticQuery,
+)
 from sentrix.application.memory_engine.tool_reads import MemoryReadTools
 from sentrix.application.memory_engine.tools import AssistantToolbox
 from sentrix.application.memory_result import ToolOutcome, failure
 from sentrix.application.retrieval.source_search import SourceSearchUnavailable
-from sentrix.domain.assistant.evidence_ledger import EvidenceRequirement
+from sentrix.domain.media.delivery_selection import DeliverySelection
 from sentrix.domain.media.import_jobs import ScopeEmbeddingConflict
+
+
+class GalleryReader(Protocol):
+    def search_assets(self, request: GallerySearchRequest) -> GallerySearchResult: ...
 
 
 def _public_fields(value):
@@ -28,15 +52,15 @@ def _public_fields(value):
     return value
 
 
-def _response(result: ToolOutcome, operation: str) -> ToolOutcome:
-    return replace(
-        result,
-        observation={
-            **_public_fields(result.observation),
-            "memory_api_version": MEMORY_API_VERSION,
-            "memory_operation": operation,
-        },
-        model_visible=_public_fields(result.model_visible),
+def _response(result: ToolOutcome, operation: str = "") -> MemoryReply:
+    trace = _public_fields(result.observation)
+    if operation:
+        trace.update(memory_api_version=MEMORY_API_VERSION, memory_operation=operation)
+    return MemoryReply(
+        data=_public_fields(result.model_visible),
+        trace=trace,
+        error=result.failure_reason,
+        attachments=tuple(MemoryAttachment(**asdict(item)) for item in result.attachments),
     )
 
 
@@ -47,32 +71,54 @@ class NativeMemoryQuery:
         reads: MemoryReadTools,
         has_source_text: Callable[[str], bool],
         verify_scope_embedding: Callable[[str], None],
+        gallery: GalleryReader,
     ) -> None:
         self._handlers = handlers
         self._verify_scope_embedding = verify_scope_embedding
         self.has_source_text = has_source_text
         self._reads = reads
+        self._gallery = gallery
+
+    def search_assets(self, request: GallerySearchRequest) -> GallerySearchResult:
+        return self._gallery.search_assets(request)
 
     def search(
-        self,
-        mode: SearchMode,
-        arguments: Mapping[str, Any],
-        *,
-        scope_id: str,
-        now: datetime,
-        requirements: Sequence[EvidenceRequirement] = (),
-    ) -> ToolOutcome:
-        tool = {
-            SearchMode.SEMANTIC: "search_memories",
-            SearchMode.ENTITY: "get_person_profile",
-            SearchMode.AGGREGATE: "query_memory_facts",
-        }[SearchMode(mode)]
+        self, request: SearchQuery, *, scope_id: str, now: datetime
+    ) -> MemoryReply[SemanticPage | PersonProfile | AggregateValue]:
+        if isinstance(request, RejectedQuery):
+            mode = request.mode
+        elif isinstance(request, SemanticQuery):
+            mode = SearchMode.SEMANTIC
+        elif isinstance(request, PersonQuery):
+            mode = SearchMode.ENTITY
+        else:
+            mode = SearchMode.AGGREGATE
         try:
             if mode == SearchMode.SEMANTIC and scope_id:
                 self._verify_scope_embedding(scope_id)
-            result = self._handlers.execute(
-                tool, arguments, scope_id=scope_id, now=now, requirements=requirements
-            )
+            if isinstance(request, RejectedQuery):
+                if mode == SearchMode.AGGREGATE:
+                    return MemoryReply(
+                        data={"status": request.detail, "reason": request.reason},
+                        error=request.reason,
+                        trace={
+                            "status": request.detail,
+                            "reason": request.reason,
+                            "filters_applied": {},
+                            "filters_not_applied": [],
+                            "memory_api_version": MEMORY_API_VERSION,
+                            "memory_operation": "Search/aggregate",
+                        },
+                    )
+                result = failure(request.reason, request.detail)
+            elif isinstance(request, SemanticQuery):
+                result = self._reads.search_query(request, scope_id=scope_id, now=now)
+            elif isinstance(request, PersonQuery):
+                result = self._handlers.person_profile(
+                    request.person, scope_id=scope_id, include_portrait=request.include_portrait
+                )
+            else:
+                result = self._handlers.aggregate(request, scope_id=scope_id, now=now)
         except ScopeEmbeddingConflict as error:
             result = failure("scope_embedding_mismatch", str(error))
         except SourceSearchUnavailable as error:
@@ -81,33 +127,59 @@ class NativeMemoryQuery:
             result = failure("invalid_search_request", str(error))
         return _response(result, "Search/" + mode)
 
-    def get_evidence(
-        self,
-        arguments: Mapping[str, Any],
-        *,
-        scope_id: str,
-        source_text: bool = False,
-        published: bool = False,
-    ) -> ToolOutcome:
-        if published:
-            return _response(self._reads.read_published(arguments, scope_id=scope_id), "GetEvidence")
-        tool = "read_source_text" if source_text else "read_memory"
-        return _response(
-            self._handlers.execute(tool, arguments, scope_id=scope_id, now=datetime.now(UTC)), "GetEvidence"
-        )
+    def get_evidence(self, request: EvidenceRead, *, scope_id: str) -> MemoryReply[EvidencePage]:
+        if request.access == "published":
+            result = self._reads.read_published(request.selection, scope_id=scope_id)
+        elif request.access == "source_text":
+            result = self._handlers.read_source_text(request.selection, scope_id=scope_id)
+        else:
+            result = self._reads.read(request.selection, scope_id=scope_id)
+        return _response(result, "GetEvidence")
 
 
 class NativeAssetAccess:
-    """Resolve only authorized handles registered in this turn, including legacy source citations."""
+    """Resolve references against this turn's authorised handles and current source versions."""
 
-    def __init__(self, handlers: AssistantToolbox) -> None:
+    def __init__(self, handlers: AssistantToolbox, reads: MemoryReadTools) -> None:
         self._handlers = handlers
-        self.deliver = handlers.deliver
-        self.cite_objects = handlers.cite_objects
-        self.cite_sources = handlers.cite_sources
+        self._reads = reads
 
-    def inspect(self, arguments: Mapping[str, Any], *, scope_id: str) -> ToolOutcome:
+    def inspect(self, request: InspectInput, *, scope_id: str) -> MemoryReply[Inspection]:
+        return _response(self._reads.inspect(request, scope_id=scope_id), "InspectAsset")
+
+    def deliver(
+        self,
+        result_set_id: str,
+        selection: DeliverySelection,
+        *,
+        scope_id: str,
+        fallback_result_set_ids: Sequence[str] = (),
+    ) -> MemoryReply[DeliveryResult]:
         return _response(
-            self._handlers.execute("inspect_asset", arguments, scope_id=scope_id, now=datetime.now(UTC)),
-            "InspectAsset",
+            self._handlers.deliver_selection(
+                result_set_id, selection, scope_id=scope_id, fallback_result_set_ids=fallback_result_set_ids
+            )
         )
+
+    def cite_objects(
+        self,
+        citations: Sequence[EvidenceCitation],
+        *,
+        scope_id: str,
+        allowed_result_set_ids: Sequence[str] = (),
+        reads: Sequence[EvidenceReadReceipt] = (),
+    ) -> tuple[MemoryAttachment, ...]:
+        items = self._handlers.cite_objects(
+            citations, scope_id=scope_id, allowed_result_set_ids=allowed_result_set_ids, reads=reads
+        )
+        return tuple(MemoryAttachment(**asdict(item)) for item in items)
+
+    def cite_sources(
+        self,
+        citations: Sequence[EvidenceCitation],
+        *,
+        scope_id: str,
+        reads: Sequence[EvidenceReadReceipt] = (),
+    ) -> tuple[MemoryAttachment, ...]:
+        items = self._handlers.cite_sources(citations, scope_id=scope_id, reads=reads)
+        return tuple(MemoryAttachment(**asdict(item)) for item in items)

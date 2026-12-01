@@ -13,6 +13,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from sentrix.domain.identity.models import AmbiguousPersonName as AmbiguousPersonName
+
 
 class ChatRole(StrEnum):
     SYSTEM = "system"
@@ -348,7 +350,3 @@ class PersonProfile:
     family_role_label: str = ""
     summary_source: str = ""
     photo_portrait: str = ""
-
-
-class AmbiguousPersonName(ValueError):
-    """More than one confirmed person matches the provided name in this scope."""

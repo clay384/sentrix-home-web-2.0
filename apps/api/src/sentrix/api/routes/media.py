@@ -39,6 +39,7 @@ from sentrix.api.schemas.media import (
     SourceEvidencePayload,
 )
 from sentrix.api.schemas.memory_api import MemoryAccepted, MemoryHTTPError
+from sentrix.application.gallery_contract import GalleryAsset
 from sentrix.application.media.build_video_memory import PROCESSING_VERSION
 from sentrix.application.media.delete_asset import DeleteAsset
 from sentrix.application.media.documents import parse_document_package
@@ -118,28 +119,7 @@ def _cached_image_response(
 
 
 def to_summary(asset: Asset, place: str = "") -> AssetSummary:
-    return AssetSummary(
-        id=asset.id,
-        file_name=asset.file_name,
-        media_type=asset.media_type.value,
-        mime_type=asset.mime_type,
-        size_bytes=asset.size_bytes,
-        status=asset.status.value,
-        captured_at=asset.captured_at.isoformat() if asset.captured_at else None,
-        place=place,
-        gps=(
-            {"latitude": asset.captured_location.latitude, "longitude": asset.captured_location.longitude}
-            if asset.captured_location
-            else None
-        ),
-        # 关键帧血缘原样带出：普通照片是 None，派生帧是迁移 0010 那三列。1.0 的
-        # ``SELECT *`` 顺带回了它们（``db.py:1505``），2.0 的窄投影不能少。
-        derived_kind=asset.derived_kind,
-        parent_asset_id=asset.parent_asset_id,
-        source_timestamp_sec=asset.source_timestamp_sec,
-        external_source_id=asset.external_source_id,
-        source_metadata=asset.source_metadata.to_dict(),
-    )
+    return AssetSummary.model_validate(GalleryAsset.from_asset(asset, place), from_attributes=True)
 
 
 @router.post("/documents/import")

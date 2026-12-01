@@ -15,6 +15,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
 from sentrix.application.identity.person_directory import EntityPersonDirectory
 from sentrix.application.media.track_pipeline import TrackPipeline
+from sentrix.application.memory_api import AssetAccessAPI, MemoryQueryAPI
 from sentrix.bootstrap.model_roles import ModelProfile, load_model_profile
 from sentrix.config import Settings
 from sentrix.domain.assistant.ports import (
@@ -434,6 +436,8 @@ class Container:
     build_revision: str = "development"
     #: cloud profile 的角色/限制配置；local 为 None。
     model_profile: ModelProfile | None = None
+    # Each request/turn gets its own provider context and evidence handles.
+    memory_engine_factory: Callable[[], tuple[MemoryQueryAPI, AssetAccessAPI]] | None = None
 
     @classmethod
     def build(cls, settings: Settings) -> Container:

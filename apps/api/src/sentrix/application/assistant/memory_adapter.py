@@ -3,13 +3,37 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
-from sentrix.application.memory_api import AssetAccessAPI, MemoryQueryAPI, SearchMode
+from sentrix.application.memory_api import (
+    AssetAccessAPI,
+    EvidenceCitation,
+    EvidenceReadReceipt,
+    MemoryQueryAPI,
+    MemoryReply,
+    SearchMode,
+)
+from sentrix.application.memory_requests import inspect_request, run_evidence, run_search
 from sentrix.application.memory_result import ToolOutcome, failure
-from sentrix.domain.assistant.evidence_ledger import EvidenceRequirement
+from sentrix.domain.assistant.evidence_ledger import EvidenceRequirement, EvidenceType, RequirementValueType
 from sentrix.domain.assistant.models import Attachment
+from sentrix.domain.media.delivery_selection import normalize_delivery_selection
+
+
+def _tool_result(reply: MemoryReply, *, person_lookup: bool = False) -> ToolOutcome:
+    return ToolOutcome(
+        observation=reply.trace,
+        model_visible=reply.data,
+        failure_reason=reply.error,
+        blocks=(
+            EvidenceType.PERSON_PROFILE
+            if person_lookup and reply.ok and reply.data.get("found") is False
+            else None
+        ),
+        attachments=tuple(Attachment(**asdict(item)) for item in reply.attachments),
+    )
 
 
 class MemoryToolAdapter:
@@ -34,15 +58,35 @@ class MemoryToolAdapter:
             "query_memory_facts": SearchMode.AGGREGATE,
         }
         if name in modes:
-            return self.memory.search(
-                modes[name], arguments, scope_id=scope_id, now=now, requirements=requirements
+            mode = modes[name]
+            hints = tuple(
+                item.description for item in requirements if item.required and str(item.status) == "open"
+            )
+            portrait = any(
+                item.evidence_type is EvidenceType.PERSON_PROFILE
+                and item.value_type is RequirementValueType.DESCRIPTION
+                for item in requirements
+            )
+            return _tool_result(
+                run_search(
+                    self.memory,
+                    mode,
+                    arguments,
+                    scope_id=scope_id,
+                    now=now,
+                    targets=hints,
+                    include_portrait=portrait,
+                ),
+                person_lookup=mode is SearchMode.ENTITY,
             )
         if name in {"read_memory", "read_source_text"}:
-            return self.memory.get_evidence(
-                arguments, scope_id=scope_id, source_text=name == "read_source_text"
+            return _tool_result(
+                run_evidence(
+                    self.memory, arguments, scope_id=scope_id, source_text=name == "read_source_text"
+                )
             )
         if name == "inspect_asset":
-            return self.assets.inspect(arguments, scope_id=scope_id)
+            return _tool_result(self.assets.inspect(inspect_request(arguments), scope_id=scope_id))
         return failure("unknown_tool", f"没有名为 {name} 的工具。")
 
     def deliver(
@@ -53,8 +97,13 @@ class MemoryToolAdapter:
         scope_id: str,
         fallback_result_set_ids: Sequence[str] = (),
     ) -> ToolOutcome:
-        return self.assets.deliver(
-            result_set_id, handles, scope_id=scope_id, fallback_result_set_ids=fallback_result_set_ids
+        return _tool_result(
+            self.assets.deliver(
+                result_set_id,
+                normalize_delivery_selection(handles),
+                scope_id=scope_id,
+                fallback_result_set_ids=fallback_result_set_ids,
+            )
         )
 
     def cite_objects(
@@ -65,11 +114,20 @@ class MemoryToolAdapter:
         allowed_result_set_ids: Sequence[str] = (),
         reads: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[Attachment, ...]:
-        return self.assets.cite_objects(
-            citations, scope_id=scope_id, allowed_result_set_ids=allowed_result_set_ids, reads=reads
+        items = self.assets.cite_objects(
+            cast(Sequence[EvidenceCitation], citations),
+            scope_id=scope_id,
+            allowed_result_set_ids=allowed_result_set_ids,
+            reads=cast(Sequence[EvidenceReadReceipt], reads),
         )
+        return tuple(Attachment(**asdict(item)) for item in items)
 
     def cite_sources(
         self, citations: Sequence[Mapping[str, Any]], *, scope_id: str, reads: Sequence[Mapping[str, Any]]
     ) -> tuple[Attachment, ...]:
-        return self.assets.cite_sources(citations, scope_id=scope_id, reads=reads)
+        items = self.assets.cite_sources(
+            cast(Sequence[EvidenceCitation], citations),
+            scope_id=scope_id,
+            reads=cast(Sequence[EvidenceReadReceipt], reads),
+        )
+        return tuple(Attachment(**asdict(item)) for item in items)

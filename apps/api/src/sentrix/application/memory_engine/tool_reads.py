@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from datetime import datetime
 
 from sentrix.application.memories.read_memory_view import ReadMemoryViews
+from sentrix.application.memory_api import SemanticQuery
 from sentrix.application.memory_engine.read_memory import (
     ReadMemory,
     ReadMemoryRequest,
@@ -25,6 +26,7 @@ from sentrix.application.memory_engine.read_memory import (
     build_video_event_payload,
     build_video_frame_payload,
 )
+from sentrix.application.memory_requests import _first_str, _limit, _str_list, parse_semantic
 from sentrix.application.memory_result import ToolOutcome, failure
 from sentrix.application.retrieval.search_memories import SearchMemories
 from sentrix.application.retrieval.source_search import SearchSources
@@ -44,77 +46,13 @@ from sentrix.domain.media.models import MediaType
 from sentrix.domain.media.ports import AssetRepository, ObservationRepository, PhotoInspector
 from sentrix.domain.media.scenes import KEYFRAME_DERIVED_KIND
 from sentrix.domain.retrieval.memory_search import (
-    ConditionScope,
     MatchMode,
-    SearchFilters,
     SearchGranularity,
     SearchHit,
-    SearchRequest,
     SearchResult,
 )
 
 log = logging.getLogger("sentrix.assistant.tool_reads")
-
-_TOP_LEVEL_KEYS = {
-    "query",
-    "granularity",
-    "modalities",
-    "content_sources",
-    "match",
-    "filters",
-    "condition_scope",
-    "limit",
-    "continuation",
-    # 结构化时间入口；统一交给编译器，不再按粒度粗化。
-    "time_range",
-    "date_range",
-    "start_date",
-    "end_date",
-    "start_time",
-    "end_time",
-}
-_FILTER_KEYS = {
-    "time",
-    "time_role",
-    "time_strict",
-    "place",
-    "place_strict",
-    "scene",
-    "person_ids",
-    "person_names",
-    "media_types",
-    "fields",
-}
-
-
-def _str_list(value: object, name: str) -> tuple[str, ...]:
-    if value is None or value == "":
-        return ()
-    if isinstance(value, str):
-        return (value.strip(),) if value.strip() else ()
-    if isinstance(value, (list, tuple)):
-        if any(not isinstance(item, (str, int, float)) for item in value):
-            raise ValueError(f"{name} 必须是字符串数组")
-        return tuple(str(item).strip() for item in value if str(item).strip())
-    raise ValueError(f"{name} 必须是字符串或字符串数组")
-
-
-def _bool(value: object, default: bool, name: str) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
-        return value.strip().lower() == "true"
-    raise ValueError(f"{name} 必须是布尔值")
-
-
-def _first_str(value: object) -> str:
-    """模型偶尔把单值写成数组（object_handles / asset_ids）；取第一个作为引用。"""
-    if isinstance(value, (list, tuple)):
-        return str(value[0]).strip() if value else ""
-    return str(value or "").strip()
-
 
 _RELATION_ALIASES = {
     "asset": "self",
@@ -132,41 +70,6 @@ def _relation_alias(value: str) -> str:
     """模型常把 relation 写成对象类型或自然语言；只做等价归一，不猜新语义。"""
     text = value.strip().lower()
     return _RELATION_ALIASES.get(text, text or "self")
-
-
-def _limit(value: object, default: int = 20) -> int:
-    if value is None or value == "":
-        return default
-    if isinstance(value, bool):
-        raise ValueError("limit 必须是整数")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    raise ValueError("limit 必须是整数")
-
-
-def _range_payload(arguments: Mapping[str, object]) -> tuple[str, str]:
-    """``time_range`` / ``start_date`` 等 → ``(time_start, time_end)``。
-
-    这里**只传递原始端点**，不做「同月扩月、同年扩年」的粗化——粗化会改变用户
-    明确给出的区间，而结果看起来仍然正常。
-    """
-    raw = arguments.get("time_range") or arguments.get("date_range")
-    start = _first_str(arguments.get("start_date") or arguments.get("start_time"))
-    end = _first_str(arguments.get("end_date") or arguments.get("end_time"))
-    if isinstance(raw, Mapping):
-        start = start or _first_str(raw.get("start") or raw.get("from") or raw.get("begin"))
-        end = end or _first_str(raw.get("end") or raw.get("to"))
-    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
-        start = start or _first_str(raw[0])
-        end = end or _first_str(raw[1])
-    elif isinstance(raw, str) and raw.strip():
-        # 字符串区间（``a 至 b`` / ``a/b``）由时间编译器拆，不在这里猜。
-        if not start and not end:
-            return raw.strip(), ""
-        start = start or raw.strip()
-    return start, end
 
 
 class MemoryReadTools:
@@ -198,15 +101,14 @@ class MemoryReadTools:
 
     def search(self, arguments: Mapping[str, object], *, scope_id: str, now: datetime) -> ToolOutcome:
         try:
-            arguments = dict(arguments)
-            variants = arguments.pop("queries", ())
-            if (
-                not isinstance(variants, (list, tuple))
-                or len(variants) > 2
-                or any(not isinstance(item, str) or not item.strip() for item in variants)
-            ):
-                raise ValueError("queries must contain at most two nonempty strings")
-            request = self._request(arguments, now=now)
+            plan = parse_semantic(arguments, now)
+        except ValueError as error:
+            return failure("invalid_search_request", str(error))
+        return self.search_query(plan, scope_id=scope_id, now=now)
+
+    def search_query(self, plan: SemanticQuery, *, scope_id: str, now: datetime) -> ToolOutcome:
+        request, variants = plan.request, plan.variants
+        try:
             if variants:
                 if not isinstance(self._search, SearchSources) or (
                     request.granularity is not SearchGranularity.ASSET
@@ -296,67 +198,6 @@ class MemoryReadTools:
                 "continuation": result.continuation,
             },
             model_visible=visible,
-        )
-
-    def _request(self, arguments: Mapping[str, object], *, now: datetime) -> SearchRequest:
-        unknown = sorted(set(arguments) - _TOP_LEVEL_KEYS - _FILTER_KEYS - {"filters"})
-        if unknown:
-            raise ValueError("unknown_request_keys:" + ",".join(unknown))
-        raw_filters = arguments.get("filters") or {}
-        if not isinstance(raw_filters, Mapping):
-            raise ValueError("filters 必须是对象")
-        unknown_filters = sorted(set(raw_filters) - _FILTER_KEYS)
-        if unknown_filters:
-            raise ValueError("unknown_filter_keys:" + ",".join(unknown_filters))
-        filters_payload = dict(raw_filters)
-        # 模型常把筛选条件平铺在顶层；同义字段归一到 filters 再校验。
-        for key in _FILTER_KEYS:
-            if key not in filters_payload and key in arguments:
-                filters_payload[key] = arguments[key]
-
-        time_start, time_end = _range_payload(arguments)
-        if time_start:
-            filters_payload["time_start"] = time_start
-        if time_end:
-            filters_payload["time_end"] = time_end
-
-        filters = SearchFilters(
-            time=str(filters_payload.get("time") or "").strip(),
-            time_start=str(filters_payload.get("time_start") or "").strip(),
-            time_end=str(filters_payload.get("time_end") or "").strip(),
-            time_role=str(filters_payload.get("time_role") or "capture").strip(),
-            time_strict=_bool(filters_payload.get("time_strict"), True, "filters.time_strict"),
-            place=str(filters_payload.get("place") or "").strip(),
-            place_strict=_bool(filters_payload.get("place_strict"), True, "filters.place_strict"),
-            scene=str(filters_payload.get("scene") or "").strip(),
-            person_ids=_str_list(filters_payload.get("person_ids"), "filters.person_ids"),
-            person_names=_str_list(filters_payload.get("person_names"), "filters.person_names"),
-            media_types=_str_list(filters_payload.get("media_types"), "filters.media_types"),
-            fields=_str_list(filters_payload.get("fields"), "filters.fields"),
-        )
-        modalities = _str_list(arguments.get("modalities"), "modalities")
-        default_level = "asset" if (modalities or filters.media_types) == ("text",) else "event"
-        try:
-            granularity = SearchGranularity(str(arguments.get("granularity") or default_level))
-            match = MatchMode(str(arguments.get("match") or "semantic"))
-            scope = ConditionScope(str(arguments.get("condition_scope") or "same_asset"))
-        except ValueError as error:
-            raise ValueError(f"unknown_enum_value:{error}") from error
-        # 服务器/运行时用的 UTC 不是用户声明的查询时区。把 now.tzinfo 注入请求会让
-        # 无时区的日历查询变成绝对时刻，而媒体 captured_at 多为当地墙上时间——那会把
-        # 所有候选判成 unknown 后按硬条件删光。只有请求本身带 timezone 才按绝对边界。
-        return SearchRequest(
-            query=str(arguments.get("query") or "").strip(),
-            granularity=granularity,
-            modalities=modalities,
-            content_sources=_str_list(arguments.get("content_sources"), "content_sources"),
-            match=match,
-            filters=filters,
-            condition_scope=scope,
-            limit=_limit(arguments.get("limit")),
-            continuation=str(arguments.get("continuation") or "").strip(),
-            as_of_date=now.date().isoformat(),
-            timezone="",
         )
 
     def _persist(self, result: SearchResult, *, scope_id: str, now: datetime) -> ResultSet:

@@ -748,3 +748,7 @@ class SemanticClaimRecord:
     revision: int
     created_at: datetime | None
     updated_at: datetime | None
+
+
+class AmbiguousPersonName(ValueError):
+    """More than one confirmed person matches the supplied name in the selected albums."""

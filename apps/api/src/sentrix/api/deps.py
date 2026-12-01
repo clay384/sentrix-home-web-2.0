@@ -5,9 +5,11 @@ from __future__ import annotations
 import secrets
 from typing import cast
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
+from sentrix.application.memory_api import MemoryQueryAPI
 from sentrix.bootstrap.container import Container
+from sentrix.bootstrap.memory_wiring import build_memory_engine
 
 INTERNAL_TOKEN_HEADER = "x-sentrix-internal-token"
 
@@ -35,6 +37,11 @@ _EXPERIENCE_DENIED: tuple[tuple[str | None, str], ...] = (
 def get_container(request: Request) -> Container:
     # app.state 是 Starlette 的动态属性，mypy 只看得见 Any；装进去的就是 Container。
     return cast(Container, request.app.state.container)
+
+
+def get_memory_query(container: Container = Depends(get_container)) -> MemoryQueryAPI:
+    query, _ = build_memory_engine(container)
+    return query
 
 
 def internal_call_guard(request: Request) -> None:

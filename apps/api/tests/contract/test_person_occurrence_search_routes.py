@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
+from sentrix.domain.places.models import AdminArea, NearestPlace, Place, PlacePrecision, PlaceSource
 from sentrix.infrastructure.persistence.database import Database
 from sentrix.infrastructure.persistence.repositories.occurrence_terms import (
     SqlitePersonOccurrenceIndex,
@@ -104,6 +106,35 @@ def test_search_accepts_explicit_person_id_without_free_text(client: TestClient)
     body = response.json()
     assert [item["asset"]["id"] for item in body["items"]] == ["asset_a"]
     assert body["items"][0]["channels"] == {"person": 1}
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        {"description": "灰色上衣"},
+        {"person_id": "person_a"},
+        {"person_id": "person_a", "description": "灰色上衣"},
+    ],
+)
+def test_gallery_person_candidates_obey_place_filter(client: TestClient, criteria: dict[str, str]) -> None:
+    container = client.app.state.container
+    _seed(container.database)
+    container.asset_place_repository.save(
+        asset_id="asset_a",
+        scope_id="album1",
+        gps=None,
+        place=Place(
+            admin=AdminArea(city="杭州市"),
+            nearest=NearestPlace(),
+            precision=PlacePrecision.CITY,
+            source=PlaceSource.PYGEOCN,
+        ),
+    )
+    matching = client.get("/api/v1/search", params={**criteria, "scope_id": "album1", "place": "杭州"})
+    elsewhere = client.get("/api/v1/search", params={**criteria, "scope_id": "album1", "place": "青岛"})
+    assert matching.status_code == elsewhere.status_code == 200
+    assert [hit["asset"]["id"] for hit in matching.json()["items"]] == ["asset_a"]
+    assert elsewhere.json()["items"] == []
 
 
 def test_occurrence_query_rejects_unknown_identity_state(client: TestClient) -> None:

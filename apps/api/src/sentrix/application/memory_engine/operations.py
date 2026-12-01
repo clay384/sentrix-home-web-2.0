@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from sentrix.application.memory_api import OperationReceipt
 from sentrix.domain.media.import_jobs import ImportJob
 
 
 def operation_view(
     job: ImportJob, *, stages, album, asset, observations, video_job, video_stages, audio_status
-) -> dict:
+) -> OperationReceipt:
     stages_by_name = {row.stage: row for row in stages}
     capabilities = {row.stage: row.status for row in stages}
     error = job.error_message
@@ -97,7 +98,7 @@ class NativeMemoryBuilds:
             embedding_identity=self.embedding_identity,
         )
 
-    def get_operation(self, operation_id: str, scope_id: str) -> dict | None:
+    def get_operation(self, operation_id: str, scope_id: str) -> OperationReceipt | None:
         job = self.jobs.get(operation_id)
         if job is None or job.scope_id != scope_id:
             return None

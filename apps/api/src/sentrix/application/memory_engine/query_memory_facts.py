@@ -134,6 +134,19 @@ class QueryMemoryFacts:
         parsed = parse_fact_arguments(arguments)
         if isinstance(parsed, FactRejection):
             return parsed
+        return self.execute_request(
+            parsed, scope_id=scope_id, viewer_id=viewer_id, conversation_id=conversation_id, now=now
+        )
+
+    def execute_request(
+        self,
+        parsed: FactRequest,
+        *,
+        scope_id: str,
+        viewer_id: str,
+        conversation_id: str,
+        now: datetime,
+    ) -> FactAnswer | FactRejection:
         if not scope_id and not parsed.person:
             # 相册范围由系统注入，模型不许自己传（``ARGUMENT_KEYS`` 里没有 scope_id）。
             # 走到这里说明装配错了，不是模型错了。
