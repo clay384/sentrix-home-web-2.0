@@ -27,10 +27,11 @@ from sentrix.api.schemas.memory_api import (
     SearchBody,
     SemanticResponse,
 )
-from sentrix.application.memory_api import MEMORY_API_VERSION, MemoryQueryAPI, SearchMode
+from sentrix.application.memory_api import MEMORY_API_VERSION, MemoryQueryAPI, OperationReceipt, SearchMode
 from sentrix.application.memory_requests import run_evidence, run_search
 from sentrix.bootstrap.container import Container
 from sentrix.bootstrap.memory_wiring import build_memory_writer, embedding_profile
+from sentrix.domain.media.models import Asset
 
 if TYPE_CHECKING:
     from sentrix.application.memory_api import MemoryErrorReply, MemoryReply
@@ -59,7 +60,9 @@ def _public(outcome: MemoryReply[object, Mapping[str, object]] | MemoryErrorRepl
         503: {"model": FailedQuery, "description": "A required retrieval component is unavailable."},
     },
 )
-def search(body: SearchBody, memory: MemoryQueryAPI = Depends(get_memory_query)):
+def search(
+    body: SearchBody, memory: MemoryQueryAPI = Depends(get_memory_query)
+) -> MemoryQueryResult | Response:
     mode = SearchMode(body.mode)
     outcome = run_search(memory, mode, body.wire_arguments(), scope_id=body.scope_id, now=datetime.now(UTC))
     if not outcome.ok:
@@ -70,12 +73,12 @@ def search(body: SearchBody, memory: MemoryQueryAPI = Depends(get_memory_query))
                 status_code=status, content=failure.model_dump(mode="json", exclude_unset=True)
             )
         return failure
-    model = {
+    models: dict[SearchMode, type[MemoryQueryResult]] = {
         SearchMode.SEMANTIC: SemanticResponse,
         SearchMode.ENTITY: EntityResponse,
         SearchMode.AGGREGATE: AggregateResponse,
-    }[mode]
-    return model.model_validate(_public(outcome))
+    }
+    return models[mode].model_validate(_public(outcome))
 
 
 @router.post(
@@ -84,16 +87,19 @@ def search(body: SearchBody, memory: MemoryQueryAPI = Depends(get_memory_query))
     response_model_exclude_unset=True,
     responses={404: {"model": MemoryHTTPError, "description": "Unknown or cross-scope evidence reference."}},
 )
-def get_evidence(body: QueryBody, memory: MemoryQueryAPI = Depends(get_memory_query)):
+def get_evidence(
+    body: QueryBody, memory: MemoryQueryAPI = Depends(get_memory_query)
+) -> EvidenceResponse | FailedQuery:
     outcome = run_evidence(memory, body.wire_arguments(), scope_id=body.scope_id, published=True)
     if outcome.error == "unknown_reference":
         raise HTTPException(404, "evidence not found")
-    model = EvidenceResponse if outcome.ok else FailedQuery
-    return model.model_validate(_public(outcome))
+    if outcome.ok:
+        return EvidenceResponse.model_validate(_public(outcome))
+    return FailedQuery.model_validate(_public(outcome))
 
 
 @router.get("/capabilities", response_model=MemoryCapabilities)
-def capabilities(scope_id: str = Scope, container: Container = Depends(get_container)):
+def capabilities(scope_id: str = Scope, container: Container = Depends(get_container)) -> dict[str, object]:
     """Inventory only. Reading these adapter properties never dispatches a model request."""
     embedding = embedding_profile(container)
     binding_status, bound_profile = container.import_jobs.scope_embedding(scope_id)
@@ -128,14 +134,16 @@ def capabilities(scope_id: str = Scope, container: Container = Depends(get_conta
     response_model_exclude_unset=True,
     responses={404: {"model": MemoryHTTPError, "description": "Operation not found in scope."}},
 )
-def get_operation(operation_id: str, scope_id: str = Scope, container: Container = Depends(get_container)):
+def get_operation(
+    operation_id: str, scope_id: str = Scope, container: Container = Depends(get_container)
+) -> OperationReceipt:
     result = build_memory_writer(container).get_operation(operation_id, scope_id)
     if result is None:
         raise HTTPException(404, "operation not found")
     return result
 
 
-def _asset(asset_id: str, scope_id: str, container: Container):
+def _asset(asset_id: str, scope_id: str, container: Container) -> Asset:
     asset = container.asset_repository.get(asset_id)
     if asset is None or asset.scope_id != scope_id:
         raise HTTPException(404, "asset not found")
@@ -147,7 +155,9 @@ def _asset(asset_id: str, scope_id: str, container: Container):
     response_model=MemoryAssetSources,
     responses={404: {"model": MemoryHTTPError, "description": "Asset not found in scope."}},
 )
-def get_asset_sources(asset_id: str, scope_id: str = Scope, container: Container = Depends(get_container)):
+def get_asset_sources(
+    asset_id: str, scope_id: str = Scope, container: Container = Depends(get_container)
+) -> dict[str, object]:
     asset = _asset(asset_id, scope_id, container)
     root = _asset(asset.parent_asset_id, scope_id, container) if asset.parent_asset_id else asset
     ids = container.import_jobs.source_ids(scope_id, root.id)
@@ -173,6 +183,6 @@ def get_asset_sources(asset_id: str, scope_id: str = Scope, container: Container
         404: {"model": MemoryHTTPError, "description": "Asset or original file not found in scope."},
     },
 )
-def get_file(asset_id: str, scope_id: str = Scope, container: Container = Depends(get_container)):
+def get_file(asset_id: str, scope_id: str = Scope, container: Container = Depends(get_container)) -> Response:
     _asset(asset_id, scope_id, container)
     return deliver_asset(asset_id, original=True, container=container)

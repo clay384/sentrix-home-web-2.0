@@ -50,7 +50,7 @@ def compare_schema(
         if not candidates:
             errors.append(f"{at}: incompatible type {expected.get('type')!r}")
             continue
-        mismatches = []
+        mismatches: list[list[str]] = []
         for candidate in candidates:
             before, after = (expected, candidate) if request else (candidate, expected)
             pair = id(before), id(after)
@@ -61,7 +61,8 @@ def compare_schema(
                 break
             mismatches.append(issues)
         else:
-            errors.extend(min(mismatches, key=len))
+            closest: list[str] = min(mismatches, key=len)
+            errors.extend(closest)
     return errors
 
 
@@ -257,7 +258,7 @@ def main() -> int:
             json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
         )
         return 0
-    errors = []
+    errors: list[str] = []
     for path in args.baseline or [BASELINE, TYPED_BASELINE]:
         errors.extend(f"{path.name}: {err}" for err in differences(yaml.safe_load(path.read_text()), spec))
     for error in errors:

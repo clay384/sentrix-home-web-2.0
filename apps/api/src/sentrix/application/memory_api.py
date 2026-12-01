@@ -246,13 +246,16 @@ class MemoryAttachment:
     excerpt: str = ""
 
 
+OperationStatus = Literal["accepted", "processing", "ready", "partial", "failed"]
+
+
 class OperationReceipt(TypedDict):
     api_version: str
     operation_id: str
     external_source_id: str
     asset_id: str
     scope_id: str
-    status: Literal["accepted", "processing", "ready", "partial", "failed"]
+    status: OperationStatus
     stage: str
     capabilities: Mapping[str, str | Mapping[str, str]]
     error: str

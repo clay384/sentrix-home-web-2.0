@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sentrix.application.memory_api import OperationReceipt
+from sentrix.application.memory_api import OperationReceipt, OperationStatus
 from sentrix.domain.media.import_jobs import ImportJob
 
 
@@ -12,6 +12,7 @@ def operation_view(
     stages_by_name = {row.stage: row for row in stages}
     capabilities = {row.stage: row.status for row in stages}
     error = job.error_message
+    status: OperationStatus
     if job.status in {"cancelled", "needs_attention"}:
         status = "failed"
     elif job.status == "partial":
