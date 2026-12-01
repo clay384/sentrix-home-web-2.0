@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar, overload
+from typing import Final, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar, overload
 
 from sentrix.application.gallery_contract import GallerySearchRequest, GallerySearchResult
 from sentrix.domain.media.delivery_selection import DeliverySelection
@@ -14,7 +14,7 @@ from sentrix.domain.media.import_jobs import ImportJob
 from sentrix.domain.retrieval.fact_query import FactRequest
 from sentrix.domain.retrieval.memory_search import SearchRequest
 
-MEMORY_API_VERSION = "1.0"
+MEMORY_API_VERSION: Final = "1.0"
 
 
 class SearchMode(StrEnum):

@@ -47,15 +47,26 @@ class GalleryReader(Protocol):
     def search_assets(self, request: GallerySearchRequest) -> GallerySearchResult: ...
 
 
-def _public_fields(value):
+class AggregateRejectionTrace(QueryTrace):
+    status: str
+    reason: str
+    filters_applied: Mapping[str, object]
+    filters_not_applied: list[str]
+
+
+def _public_fields(value: Mapping[str, object]) -> dict[str, object]:
+    return {
+        key: _public_value(item)
+        for key, item in value.items()
+        if key not in {"path", "file_path", "source_path", "original_path", "preview_path"}
+    }
+
+
+def _public_value(value: object) -> object:
     if isinstance(value, Mapping):
-        return {
-            key: _public_fields(item)
-            for key, item in value.items()
-            if key not in {"path", "file_path", "source_path", "original_path", "preview_path"}
-        }
+        return _public_fields(value)
     if isinstance(value, (list, tuple)):
-        return [_public_fields(item) for item in value]
+        return [_public_value(item) for item in value]
     return value
 
 
@@ -120,17 +131,18 @@ class NativeMemoryQuery:
                 self._verify_scope_embedding(scope_id)
             if isinstance(request, RejectedQuery):
                 if mode == SearchMode.AGGREGATE:
+                    rejection_trace: AggregateRejectionTrace = {
+                        "status": request.detail,
+                        "reason": request.reason,
+                        "filters_applied": {},
+                        "filters_not_applied": [],
+                        "memory_api_version": MEMORY_API_VERSION,
+                        "memory_operation": "Search/aggregate",
+                    }
                     return MemoryErrorReply(
                         data={"status": request.detail, "reason": request.reason},
                         error=request.reason,
-                        trace={
-                            "status": request.detail,
-                            "reason": request.reason,
-                            "filters_applied": {},
-                            "filters_not_applied": [],
-                            "memory_api_version": MEMORY_API_VERSION,
-                            "memory_operation": "Search/aggregate",
-                        },
+                        trace=rejection_trace,
                     )
                 result = failure(request.reason, request.detail)
             elif isinstance(request, SemanticQuery):

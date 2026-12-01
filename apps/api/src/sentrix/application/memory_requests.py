@@ -256,7 +256,7 @@ def _reference(arguments: Mapping[str, object], *, published: bool) -> dict[str,
             normalized[name] = _first_str(item.get("object_id"))
             normalized["object_kind"] = normalized.get("object_kind") or item.get("object_kind") or ""
             break
-    out = {}
+    out: dict[str, object] = {}
     if isinstance(raw_ref, Mapping) and any(
         raw_ref.get(k) for k in ("authority_fingerprint", "read_fingerprint", "document_revision")
     ):
